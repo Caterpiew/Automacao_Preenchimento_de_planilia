@@ -16,8 +16,8 @@ from sheets_sync import (
     load_sheet_data,
 )
 
-st.set_page_config(page_title="Conciliador de Base (v7)", layout="wide")
-st.title("Conciliador de Veículos na Base, Em Andamento & Agendamentos (v7)")
+st.set_page_config(page_title="Conciliador de Base (v8)", layout="wide")
+st.title("Conciliador de Veículos na Base, Em Andamento & Agendamentos (v8)")
 st.caption(
     "Lê automaticamente a aba datada mais recente como backup intacto e gera uma nova aba com a data atual (DD/MM/AAAA)."
 )
@@ -98,7 +98,7 @@ contacts_hash = hashlib.md5(str(sorted(contacts.items())).encode("utf-8")).hexdi
 sig_raw = (
     hashlib.md5(pdf_bytes).hexdigest()
     + hashlib.md5(xlsx_bytes).hexdigest()
-    + f"|v7|{fonte_planilha}|{source_tab}|{sistema}|{include_blank_sistema}|{len(df_sheet)}|{contacts_hash}"
+    + f"|v8|{fonte_planilha}|{source_tab}|{sistema}|{include_blank_sistema}|{len(df_sheet)}|{contacts_hash}"
 )
 
 report = parse_complete_pdf(BytesIO(pdf_bytes), known_associations=set(contacts.keys()))
@@ -117,14 +117,15 @@ prepared = prepare_reconciliation(
     include_blank_sistema=include_blank_sistema,
 )
 
-c1, c2, c3, c4, c5, c6, c7 = st.columns(7)
-c1.metric("Linhas planilha", prepared.stats["planilha_linhas"])
-c2.metric("Base (únicas)", prepared.stats["pdf_base_unicas"])
-c3.metric("Em Andamento", prepared.stats["pdf_em_andamento_reboque"])
-c4.metric("Agendados", prepared.stats["pdf_agendados_reboque"])
-c5.metric("Ignorados (≠Reboque)", prepared.stats["pdf_ignorados_nao_reboque"])
-c6.metric("Placas duplicadas", prepared.stats["placas_com_duplicidade"])
-c7.metric("Retirados da base", prepared.stats["saidas"])
+c1, c2, c3, c4, c5, c6, c7, c8 = st.columns(8)
+c1.metric("Linhas aba anterior", prepared.stats["planilha_linhas"])
+c2.metric("Excluídas (já retiradas)", prepared.stats["retiradas_anteriores_excluidas"])
+c3.metric("Base (únicas)", prepared.stats["pdf_base_unicas"])
+c4.metric("Em Andamento", prepared.stats["pdf_em_andamento_reboque"])
+c5.metric("Agendados", prepared.stats["pdf_agendados_reboque"])
+c6.metric("Ignorados (≠Reboque)", prepared.stats["pdf_ignorados_nao_reboque"])
+c7.metric("Placas duplicadas", prepared.stats["placas_com_duplicidade"])
+c8.metric("Novas saídas", prepared.stats["saidas"])
 
 if prepared.alertas_gerais or not prepared.ignorados_nao_reboque.empty:
     with st.expander(
@@ -360,7 +361,8 @@ else:
                 st.success(
                     f"Concluído! Aba `{summary['backup_tab']}` mantida intacta como backup | "
                     f"Nova aba criada: `{summary['new_tab']}` | "
-                    f"Novas: {summary['novas']} | Retiradas: {summary['saidas']} | "
+                    f"Já retiradas não transportadas: {summary['removed_prev_retired']} | "
+                    f"Novas: {summary['novas']} | Novas saídas: {summary['saidas']} | "
                     f"Agendadas (linhas existentes): {summary['agendados_existentes']}"
                 )
             except Exception as e:

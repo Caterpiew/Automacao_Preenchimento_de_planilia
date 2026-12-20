@@ -19,6 +19,7 @@ class PreparedReconciliation:
     saidas: pd.DataFrame
     agendados_existentes_sem_dup: pd.DataFrame
     ignorados_nao_reboque: pd.DataFrame
+    linhas_retiradas_anteriores: list[int] = field(default_factory=list)
     alertas_duplicidade: list[str] = field(default_factory=list)
     alertas_gerais: list[str] = field(default_factory=list)
     anomaly_triggered: bool = False
@@ -116,12 +117,21 @@ def prepare_reconciliation(
     df["sistema_norm"] = df["Sistema"].fillna("").astype(str).str.strip().str.upper()
 
     sheet_rows_by_plate: dict[str, list[dict]] = defaultdict(list)
+    linhas_retiradas_anteriores: list[int] = []
     for _, row in df.iterrows():
         p = row["placa_norm"]
         if p:
             sheet_rows_by_plate[p].append(row.to_dict())
+            if row["status_lower"] == "retirado da base":
+                linhas_retiradas_anteriores.append(int(row["excel_row"]))
 
-    existing_plates = set(sheet_rows_by_plate.keys())
+    # Considera como "já presentes na nova aba" apenas placas que NÃO estavam como 'Retirado da base'
+    # (pois linhas 'Retirado da base' da data anterior não são copiadas para a aba da data atual)
+    existing_plates = {
+        p
+        for p, rows_list in sheet_rows_by_plate.items()
+        if any(str(r.get("status_lower", "")).strip() != "retirado da base" for r in rows_list)
+    }
 
     for p, rows_list in sheet_rows_by_plate.items():
         if len(rows_list) > 1:
@@ -191,21 +201,27 @@ def prepare_reconciliation(
         )
 
         existing_rows = sheet_rows_by_plate.get(placa, [])
-        active_existing = [
+        carried_rows = [
             r for r in existing_rows
+            if str(r.get("status_lower", "")).strip() != "retirado da base"
+        ]
+        active_existing = [
+            r for r in carried_rows
             if str(r.get("status_lower", "")).strip() == "está na base"
             and str(r.get("sistema_norm", "")).strip() in {"", sistema}
         ]
         already_scheduled_existing = [
-            r for r in existing_rows
+            r for r in carried_rows
             if str(r.get("status_lower", "")).strip() == "retirada agendada"
             and str(r.get("sistema_norm", "")).strip() in {"", sistema}
         ]
 
-        if existing_rows:
+        if carried_rows:
             resumo_sheet = "; ".join(
-                f"Linha {int(r['excel_row'])} ({r['Status']})" for r in existing_rows
+                f"Linha {int(r['excel_row'])} ({r['Status']})" for r in carried_rows
             )
+        elif existing_rows:
+            resumo_sheet = "Estava 'Retirado da base' na data anterior (não transportada)"
         else:
             resumo_sheet = "Não está na planilha"
 
@@ -418,12 +434,14 @@ def prepare_reconciliation(
         saidas=df_saidas,
         agendados_existentes_sem_dup=df_agend_exist_sem_dup,
         ignorados_nao_reboque=df_ign,
+        linhas_retiradas_anteriores=sorted(linhas_retiradas_anteriores),
         alertas_duplicidade=alertas_duplicidade,
         alertas_gerais=alertas_gerais,
         anomaly_triggered=anomaly_triggered,
         anomaly_reason=anomaly_reason,
         stats={
             "planilha_linhas": len(df),
+            "retiradas_anteriores_excluidas": len(linhas_retiradas_anteriores),
             "pdf_blocos_total": report.total_protocol_blocks,
             "pdf_base_unicas": len(base_by_plate),
             "pdf_em_andamento_reboque": len(report.in_progress_records),

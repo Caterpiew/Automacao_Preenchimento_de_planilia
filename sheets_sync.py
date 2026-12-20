@@ -401,8 +401,7 @@ def build_updated_local_excel(
     if updated_contact_values:
         _sync_contacts_worksheet(wb, updated_contact_values)
 
-    _normalize_existing_formulas_for_excel(ws, last_data_row)
-
+    # 1. Aplica saídas e agendamentos nos índices originais ANTES de remover 'Retirado da base' anteriores
     if not df_saidas.empty:
         for _, row in df_saidas[df_saidas["Aplicar"] == True].iterrows():
             ws.cell(int(row["Linha"]), 4).value = "Retirado da base"
@@ -411,12 +410,43 @@ def build_updated_local_excel(
         for _, row in df_agend_exist[df_agend_exist["Aplicar"] == True].iterrows():
             ws.cell(int(row["Linha"]), 4).value = row["Novo Status"]
 
-    cur_row = last_data_row + 1
+    # 2. Remove da nova aba todas as linhas que já estavam como 'Retirado da base' na data anterior
+    #    (mantendo intocadas as novas saídas do dia marcadas no passo acima)
+    rows_to_remove: set[int] = set()
+    for r in range(2, last_data_row + 1):
+        placa_val = ws.cell(r, 1).value
+        if placa_val is None or str(placa_val).strip() == "":
+            continue
+        # Verifica se esta linha já era 'Retirado da base' na aba anterior
+        prev_status = str(src_ws.cell(r, 4).value or "").strip().lower()
+        if prev_status == "retirado da base":
+            rows_to_remove.add(r)
+
+    if rows_to_remove:
+        for r in sorted(rows_to_remove, reverse=True):
+            ws.delete_rows(r, 1)
+
+    # Recalcula última linha preenchida após exclusão e reajusta referências de linha nas fórmulas
+    new_last_row = 1
+    for r in range(2, ws.max_row + 1):
+        if any(ws.cell(r, c).value is not None and str(ws.cell(r, c).value).strip() != "" for c in range(1, 7)):
+            new_last_row = r
+            # Atualiza fórmulas da linha r para apontarem para a própria linha r
+            for c_idx in (3, 7, 8, 9):
+                val = str(ws.cell(r, c_idx).value or "")
+                if val.startswith("="):
+                    val = re.sub(r"\b([A-I])\d+\b", lambda m: f"{m.group(1)}{r}", val)
+                    ws.cell(r, c_idx).value = val
+
+    _normalize_existing_formulas_for_excel(ws, new_last_row)
+
+    # 3. Insere novas entradas aprovadas logo após a última linha ativa
+    cur_row = new_last_row + 1
     if not df_novas.empty:
         selected_novas = df_novas[df_novas["Aplicar"] == True]
         for _, row in selected_novas.iterrows():
-            if last_data_row >= 2:
-                _copy_row_style(ws, last_data_row, cur_row, max_col=9)
+            if new_last_row >= 2:
+                _copy_row_style(ws, new_last_row, cur_row, max_col=9)
             ws.cell(cur_row, 1).value = row["Placa"]
             ws.cell(cur_row, 2).value = row["Associação"]
             ws.cell(cur_row, 3).value = _excel_col_c_formula(cur_row, default_else=situacao_default_else)
@@ -431,7 +461,7 @@ def build_updated_local_excel(
             ws.cell(cur_row, 9).value = _excel_col_i_formula(cur_row)
             cur_row += 1
 
-    final_row = max(last_data_row, cur_row - 1)
+    final_row = max(new_last_row, cur_row - 1)
     _apply_situacao_wrap_and_height(ws, final_row)
 
     if "PlanilhaAtualizada" in ws.tables and final_row >= 2:
@@ -635,6 +665,15 @@ def apply_changes_to_sheets(
             "Para não sobrescrever dados do mesmo dia, renomeie ou remova a aba existente antes de gerar novamente."
         )
 
+    # Lê os valores atuais da aba anterior antes de duplicar para identificar linhas 'Retirado da base'
+    src_display_rows = ws_source.get_all_values(value_render_option="FORMATTED_VALUE")
+    prev_retired_rows: list[int] = []
+    for r_idx, r_vals in enumerate(src_display_rows[1:], start=2):
+        placa_cell = r_vals[0].strip() if len(r_vals) > 0 else ""
+        status_cell = r_vals[3].strip().lower() if len(r_vals) > 3 else ""
+        if placa_cell and status_cell == "retirado da base":
+            prev_retired_rows.append(r_idx)
+
     # Duplica a aba mais recente (mantendo a original intacta como backup)
     ws = sh.duplicate_sheet(
         source_sheet_id=ws_source.id,
@@ -642,13 +681,13 @@ def apply_changes_to_sheets(
         new_sheet_name=new_tab_name,
     )
 
-    batch_payload: list[dict] = []
-
+    # 1. Aplica saídas do dia e agendamentos nos índices originais ANTES de excluir linhas antigas
+    pre_delete_payload: list[dict] = []
     saidas_count = 0
     if not df_saidas.empty:
         selected = df_saidas[df_saidas["Aplicar"] == True]
         for _, row in selected.iterrows():
-            batch_payload.append(
+            pre_delete_payload.append(
                 {"range": f"D{int(row['Linha'])}", "values": [["Retirado da base"]]}
             )
             saidas_count += 1
@@ -657,11 +696,36 @@ def apply_changes_to_sheets(
     if not df_agend_exist.empty:
         selected = df_agend_exist[df_agend_exist["Aplicar"] == True]
         for _, row in selected.iterrows():
-            batch_payload.append(
+            pre_delete_payload.append(
                 {"range": f"D{int(row['Linha'])}", "values": [[row["Novo Status"]]]}
             )
             agend_exist_count += 1
 
+    if pre_delete_payload:
+        ws.batch_update(pre_delete_payload, value_input_option="USER_ENTERED")
+
+    # 2. Exclui da nova aba todas as linhas que já estavam como 'Retirado da base' na data anterior
+    #    (deleteDimension em ordem decrescente ajusta automaticamente as fórmulas das linhas mantidas)
+    removed_prev_count = len(prev_retired_rows)
+    if prev_retired_rows:
+        delete_requests = [
+            {
+                "deleteDimension": {
+                    "range": {
+                        "sheetId": ws.id,
+                        "dimension": "ROWS",
+                        "startIndex": r_idx - 1,
+                        "endIndex": r_idx,
+                    }
+                }
+            }
+            for r_idx in sorted(prev_retired_rows, reverse=True)
+        ]
+        sh.batch_update({"requests": delete_requests})
+
+    effective_last_row = max(1, last_data_row - removed_prev_count)
+
+    # 3. Insere novas entradas logo após a última linha mantida
     novas_selected = (
         df_novas[df_novas["Aplicar"] == True].reset_index(drop=True)
         if not df_novas.empty
@@ -669,7 +733,7 @@ def apply_changes_to_sheets(
     )
     novas_count = len(novas_selected)
 
-    start_row = last_data_row + 1
+    start_row = effective_last_row + 1
     end_row = start_row + novas_count - 1
 
     if novas_count > 0:
@@ -679,7 +743,7 @@ def apply_changes_to_sheets(
         new_rows_values = []
         for offset, row in novas_selected.iterrows():
             r_idx = start_row + offset
-            if last_data_row >= 2:
+            if effective_last_row >= 2:
                 new_rows_values.append(
                     [
                         row["Placa"],
@@ -705,18 +769,18 @@ def apply_changes_to_sheets(
                     ]
                 )
 
-        target_col_end = "F" if last_data_row >= 2 else "I"
-        batch_payload.append(
-            {"range": f"A{start_row}:{target_col_end}{end_row}", "values": new_rows_values}
+        target_col_end = "F" if effective_last_row >= 2 else "I"
+        ws.batch_update(
+            [{"range": f"A{start_row}:{target_col_end}{end_row}", "values": new_rows_values}],
+            value_input_option="USER_ENTERED",
         )
 
-    if batch_payload:
-        ws.batch_update(batch_payload, value_input_option="USER_ENTERED")
+    final_table_end = max(effective_last_row, end_row if novas_count > 0 else effective_last_row)
+    requests = []
 
     if novas_count > 0:
-        requests = []
-        if last_data_row >= 2:
-            src_idx = last_data_row - 1
+        if effective_last_row >= 2:
+            src_idx = effective_last_row - 1
             dst_start_idx = start_row - 1
             dst_end_idx = end_row
             requests.extend(
@@ -782,7 +846,8 @@ def apply_changes_to_sheets(
             }
         )
 
-        # Expande automaticamente a Tabela nativa do Google Sheets na nova aba até end_row
+    # Atualiza o intervalo da Tabela nativa do Google Sheets na nova aba (cobrindo exclusões + novas linhas)
+    if final_table_end >= 2:
         try:
             meta = sh.fetch_sheet_metadata()
             for sheet_meta in meta.get("sheets", []):
@@ -796,7 +861,7 @@ def apply_changes_to_sheets(
                                         "range": {
                                             "sheetId": ws.id,
                                             "startRowIndex": 0,
-                                            "endRowIndex": end_row,
+                                            "endRowIndex": final_table_end,
                                             "startColumnIndex": 0,
                                             "endColumnIndex": 9,
                                         },
@@ -808,6 +873,7 @@ def apply_changes_to_sheets(
         except Exception:
             pass
 
+    if requests:
         try:
             sh.batch_update({"requests": requests})
         except Exception:
@@ -818,6 +884,7 @@ def apply_changes_to_sheets(
     return {
         "backup_tab": backup_tab_name,
         "new_tab": new_tab_name,
+        "removed_prev_retired": removed_prev_count,
         "novas": novas_count,
         "saidas": saidas_count,
         "agendados_existentes": agend_exist_count,
