@@ -109,11 +109,17 @@ streamlit run app.py
 2. O pacote será gerado em `dist\ConciliadorBase\` contendo `ConciliadorBase.exe`.
 3. Copie `.env` e `credentials.json` apenas no ambiente local/interno de uso e execute `ConciliadorBase.exe`.
 
+### 5. Testar com o kit de demonstração (`examples/`)
+Quem baixar o projeto sem possuir uma planilha pronta pode testar imediatamente no modo **Arquivo Excel Local (Modo Teste)** usando os arquivos sintéticos em `examples/`:
+
+- **`examples/modelo_planilha.xlsx`:** planilha modelo já estruturada com as colunas `A`–`I`, tabela nativa, fórmulas e a aba `Contatos_Associacoes` preenchida com dados fictícios.
+- **`examples/exemplo_relatorio.pdf`:** relatório PDF sintético (placas `AAA0A01`–`EEE4E05` e associações fictícias) que exercita novas entradas, saídas, agendamentos, revisão de duplicidades e descarte de serviço não-`REBOQUE`.
+
 ---
 
 ## Segurança e aviso sobre dados fictícios
 
-- Os nomes de associações definidos em `config.py` (`AURORA`, `BOREAL`, `CERRADO`, `HORIZONTE`, `SOLARIS`, `VERTICE`, etc.) são **100% fictícios**, mantidos como exemplo estrutural para fins de portfólio e demonstração. Adapte essas listas para o seu ambiente antes de usar em produção.
+- **Todos os nomes de associações, contatos, e-mails, placas, protocolos e demais dados presentes no código (`config.py`) e nos arquivos de exemplo (`examples/`) são 100% fictícios**, com nomes substituídos propositalmente para proteger a privacidade e a integridade das empresas envolvidas. Adapte as regras de `config.py` e a aba `Contatos_Associacoes` ao seu ambiente antes de usar em produção.
 - **Nunca** versione ou compartilhe `.env`, `credentials.json`, chaves privadas, PDFs operacionais ou planilhas `.xlsx`/`.csv` reais — o `.gitignore` já bloqueia esses artefatos por padrão.
 
 ---

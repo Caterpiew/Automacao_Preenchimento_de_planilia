@@ -34,6 +34,10 @@ dist/
 *.bak
 *.tmp
 
+# Excecoes explicitas apenas para os arquivos sinteticos de demonstracao
+!examples/modelo_planilha.xlsx
+!examples/exemplo_relatorio.pdf
+
 # Sistema operacional
 .DS_Store
 Thumbs.db

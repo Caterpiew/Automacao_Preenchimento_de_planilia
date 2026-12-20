@@ -1,0 +1,146 @@
+%PDF-1.4
+%âãÏÓ
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [ 5 0 R 7 0 R ] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Length 1318 >>
+stream
+BT
+/F1 10 Tf
+14 TL
+50 780 Td
+(Monitoramento Operacional - Relatorio Demonstrativo \(Dados Ficticios\)) Tj
+T* (20/12/2026, 10:00) Tj
+T* () Tj
+T* (Serviços Em Andamento) Tj
+T* (Protocolo do Serviço) Tj
+T* (S00-00001) Tj
+T* (Abertura do Serviço) Tj
+T* (20/12/2026, 09:10) Tj
+T* (Nome Tomador) Tj
+T* (AURORA PROTECAO VEICULAR) Tj
+T* (Nome Prestador) Tj
+T* (PRESTADOR DEMO 01) Tj
+T* (Telefone Prestador) Tj
+T* (\(00\) 90000-0001) Tj
+T* (Serviço) Tj
+T* (REBOQUE) Tj
+T* (Nome Solicitante) Tj
+T* (SOLICITANTE DEMO 01) Tj
+T* (Item Coberto) Tj
+T* (Placa: AAA0A01) Tj
+T* () Tj
+T* (Serviços Agendados) Tj
+T* (Protocolo do Serviço) Tj
+T* (S00-00002) Tj
+T* (Agendado para 21/12/2026, 14:00) Tj
+T* (Nome Tomador) Tj
+T* (BOREAL ASSOCIACAO) Tj
+T* (Nome Prestador) Tj
+T* (PRESTADOR DEMO 02) Tj
+T* (Telefone Prestador) Tj
+T* (\(00\) 90000-0002) Tj
+T* (Serviço) Tj
+T* (REBOQUE) Tj
+T* (Nome Solicitante) Tj
+T* (SOLICITANTE DEMO 02) Tj
+T* (Item Coberto) Tj
+T* (Placa: BBB1B02) Tj
+T* () Tj
+T* (Veículos na Base) Tj
+T* (Protocolo do Serviço) Tj
+T* (S00-00003) Tj
+T* (Na base desde: 01/12/2026, 08:15:00) Tj
+T* (Nome Tomador) Tj
+T* (AURORA PROTECAO VEICULAR) Tj
+T* (Nome Prestador) Tj
+T* (PRESTADOR DEMO 01) Tj
+T* (Serviço) Tj
+T* (REBOQUE) Tj
+T* (Nome Solicitante) Tj
+T* (SOLICITANTE DEMO 01) Tj
+T* (Item Coberto) Tj
+T* (Placa: AAA0A01) Tj
+ET
+endstream
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R >>
+endobj
+6 0 obj
+<< /Length 1001 >>
+stream
+BT
+/F1 10 Tf
+14 TL
+50 780 Td
+() Tj
+T* (Protocolo do Serviço) Tj
+T* (S00-00004) Tj
+T* (Na base desde: 01/12/2026, 09:30:00) Tj
+T* (Nome Tomador) Tj
+T* (BOREAL ASSOCIACAO) Tj
+T* (Nome Prestador) Tj
+T* (PRESTADOR DEMO 02) Tj
+T* (Serviço) Tj
+T* (REBOQUE) Tj
+T* (Nome Solicitante) Tj
+T* (SOLICITANTE DEMO 02) Tj
+T* (Item Coberto) Tj
+T* (Placa: BBB1B02) Tj
+T* () Tj
+T* (Protocolo do Serviço) Tj
+T* (S00-00005) Tj
+T* (Na base desde: 20/12/2026, 10:00:00) Tj
+T* (Nome Tomador) Tj
+T* (SOLARIS ASSISTENCIA) Tj
+T* (Nome Prestador) Tj
+T* (PRESTADOR DEMO 03) Tj
+T* (Serviço) Tj
+T* (REBOQUE) Tj
+T* (Nome Solicitante) Tj
+T* (SOLICITANTE DEMO 03) Tj
+T* (Item Coberto) Tj
+T* (Placa: DDD3D04) Tj
+T* () Tj
+T* (Protocolo do Serviço) Tj
+T* (S00-00006) Tj
+T* (Na base desde: 20/12/2026, 11:00:00) Tj
+T* (Nome Tomador) Tj
+T* (ESTRELA SUL) Tj
+T* (Nome Prestador) Tj
+T* (PRESTADOR DEMO 04) Tj
+T* (Serviço) Tj
+T* (CHAVEIRO) Tj
+T* (Nome Solicitante) Tj
+T* (SOLICITANTE DEMO 04) Tj
+T* (Item Coberto) Tj
+T* (Placa: EEE4E05) Tj
+ET
+endstream
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents 6 0 R >>
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000129 00000 n 
+0000000226 00000 n 
+0000001595 00000 n 
+0000001721 00000 n 
+0000002773 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R >>
+startxref
+2899
+%%EOF
