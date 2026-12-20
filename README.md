@@ -1,4 +1,4 @@
-# Conciliador de Base de Veículos
+# Conciliador Automático de Veículos na Base
 
 Aplicação em Python e Streamlit para automatizar a conciliação entre relatórios PDF exportados do portal de monitoramento e a planilha de controle de veículos na base (via **Google Sheets** ou **Excel local `.xlsx`**).
 
@@ -143,4 +143,4 @@ Este projeto foi concebido, validado em fluxo operacional real e evoluído de po
 
 ## Histórico de versões
 
-Acompanhe a evolução completa do projeto (`v1.0.0` até `v10.0.0` e a versão portátil `v10.1.0`) no [CHANGELOG.md](CHANGELOG.md) ou na aba [Releases](https://github.com/Caterpiew/Automacao_Preenchimento_de_planilia/releases).
+Acompanhe a evolução completa do projeto (`v1.0.0` até `v10.0.0` e a versão portátil `v10.1.0`) no [CHANGELOG.md](CHANGELOG.md) ou na aba [Releases](https://github.com/Caterpiew/conciliador-automatico-veiculos-base/releases).
