@@ -1,0 +1,39 @@
+# Segredos e credenciais
+.env
+.env.*
+!.env.example
+credentials.json
+*credentials*.json
+*service_account*.json
+token.json
+*.pem
+*.key
+
+# Ambientes virtuais e cache Python
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Builds, empacotamento e executaveis
+build/
+dist/
+*.spec
+*.exe
+*.zip
+
+# Dados operacionais e logs
+*.pdf
+*.xlsx
+*.xls
+*.csv
+*.log
+*.bak
+*.tmp
+
+# Sistema operacional
+.DS_Store
+Thumbs.db
