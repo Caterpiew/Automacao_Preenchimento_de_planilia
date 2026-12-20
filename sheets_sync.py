@@ -9,6 +9,7 @@ import re
 import gspread
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.worksheet.table import Table, TableStyleInfo
 import pandas as pd
 
 from config import (
@@ -464,11 +465,33 @@ def build_updated_local_excel(
     final_row = max(new_last_row, cur_row - 1)
     _apply_situacao_wrap_and_height(ws, final_row)
 
-    if "PlanilhaAtualizada" in ws.tables and final_row >= 2:
-        tbl = ws.tables["PlanilhaAtualizada"]
-        tbl.ref = f"A1:I{final_row}"
-        if tbl.autoFilter is not None:
-            tbl.autoFilter.ref = f"A1:I{final_row}"
+    if final_row >= 2:
+        if "PlanilhaAtualizada" in ws.tables:
+            tbl = ws.tables["PlanilhaAtualizada"]
+            tbl.ref = f"A1:I{final_row}"
+            if tbl.autoFilter is not None:
+                tbl.autoFilter.ref = f"A1:I{final_row}"
+        elif "PlanilhaAtualizada" in src_ws.tables:
+            # wb.copy_worksheet() do openpyxl não clona objetos Table; recria na nova aba datada
+            orig_tbl = src_ws.tables["PlanilhaAtualizada"]
+            # Garante nome único de tabela no workbook caso src_ws também mantenha a original
+            new_tbl_name = (
+                "PlanilhaAtualizada"
+                if ws is src_ws
+                else f"PlanilhaAtualizada_{new_tab_name.replace('-', '_')}"
+            )
+            cloned_tbl = Table(displayName=new_tbl_name, ref=f"A1:I{final_row}")
+            if orig_tbl.tableStyleInfo is not None:
+                cloned_tbl.tableStyleInfo = copy(orig_tbl.tableStyleInfo)
+            else:
+                cloned_tbl.tableStyleInfo = TableStyleInfo(
+                    name="TableStyleMedium2",
+                    showFirstColumn=False,
+                    showLastColumn=False,
+                    showRowStripes=True,
+                    showColumnStripes=False,
+                )
+            ws.add_table(cloned_tbl)
 
     buf = BytesIO()
     wb.save(buf)
@@ -846,14 +869,21 @@ def apply_changes_to_sheets(
             }
         )
 
-    # Atualiza o intervalo da Tabela nativa do Google Sheets na nova aba (cobrindo exclusões + novas linhas)
+    table_expanded = False
+    table_note = ""
+
+    # Atualiza o intervalo da Tabela nativa e sincroniza/limpa eventual basicFilter solto na nova aba
     if final_table_end >= 2:
+        table_reqs: list[dict] = []
+        filter_reqs: list[dict] = []
         try:
             meta = sh.fetch_sheet_metadata()
             for sheet_meta in meta.get("sheets", []):
                 if sheet_meta.get("properties", {}).get("sheetId") == ws.id:
+                    if sheet_meta.get("basicFilter") is not None:
+                        filter_reqs.append({"clearBasicFilter": {"sheetId": ws.id}})
                     for tbl in sheet_meta.get("tables", []):
-                        requests.append(
+                        table_reqs.append(
                             {
                                 "updateTable": {
                                     "table": {
@@ -870,16 +900,26 @@ def apply_changes_to_sheets(
                                 }
                             }
                         )
-        except Exception:
-            pass
+        except Exception as exc:
+            table_note = f"Não foi possível ler metadados da tabela: {exc}"
+
+        if filter_reqs:
+            try:
+                sh.batch_update({"requests": filter_reqs})
+            except Exception:
+                pass
+
+        if table_reqs:
+            try:
+                sh.batch_update({"requests": table_reqs})
+                table_expanded = True
+            except Exception as exc:
+                table_note = f"updateTable não aplicado pela API ({exc}); ajuste o intervalo da tabela se necessário."
+        elif not table_note:
+            table_note = "Nenhuma tabela nativa encontrada na nova aba (filtro de aba limpo se havia)."
 
     if requests:
-        try:
-            sh.batch_update({"requests": requests})
-        except Exception:
-            fallback_reqs = [r for r in requests if "updateTable" not in r]
-            if fallback_reqs:
-                sh.batch_update({"requests": fallback_reqs})
+        sh.batch_update({"requests": requests})
 
     return {
         "backup_tab": backup_tab_name,
@@ -888,4 +928,6 @@ def apply_changes_to_sheets(
         "novas": novas_count,
         "saidas": saidas_count,
         "agendados_existentes": agend_exist_count,
+        "table_expanded": table_expanded,
+        "table_note": table_note,
     }

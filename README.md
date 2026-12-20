@@ -1,11 +1,11 @@
-# v8
+# v9
 
-Limpeza automática da base entre uma data e outra.
+Correções de tabela, filtros e controle de sessão.
 
 ## O que mudou
-- Linhas marcadas como Retirado da base na aba anterior não são copiadas para a nova aba datada.
-- As saídas detectadas no dia continuam aparecendo na aba criada hoje com status Retirado da base.
-- Atualização do intervalo da tabela nativa na nova aba gerada.
+- Limpeza de `basicFilter` solto antes de expandir o intervalo da tabela nativa no Google Sheets.
+- Clonagem e expansão da tabela nativa ao duplicar aba no modo Excel local (`.xlsx`).
+- Reset automático de `last_created_tab` ao trocar de arquivo ou data na barra lateral.
 
 ## Como rodar
 ```bash
