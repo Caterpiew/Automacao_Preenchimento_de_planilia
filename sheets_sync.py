@@ -5,6 +5,7 @@ from datetime import datetime
 from io import BytesIO
 import math
 import re
+import time
 
 import gspread
 import openpyxl
@@ -40,6 +41,24 @@ def parse_tab_date(title: str) -> datetime | None:
         return datetime.strptime(f"{m.group(1)}/{m.group(2)}/{m.group(3)}", "%d/%m/%Y")
     except ValueError:
         return None
+
+
+def format_google_table_name(tab_date_str: str) -> str:
+    """Formata o nome da Tabela no padrão 'Tabela DD.MM.AA' (ex.: '08/12/2026' -> 'Tabela 08.12.26')."""
+    dt = parse_tab_date(tab_date_str)
+    if dt is not None:
+        return f"Tabela {dt.strftime('%d.%m.%y')}"
+    clean = re.sub(r"[/\-]+", ".", str(tab_date_str).strip())
+    return f"Tabela {clean}"
+
+
+def format_excel_table_name(tab_date_str: str) -> str:
+    """Formata o displayName da Tabela no Excel local (sem espaços ou pontos): 'Tabela_DD_MM_AA'."""
+    dt = parse_tab_date(tab_date_str)
+    if dt is not None:
+        return f"Tabela_{dt.strftime('%d_%m_%y')}"
+    clean = re.sub(r"[^A-Za-z0-9_]+", "_", str(tab_date_str).strip()).strip("_")
+    return f"Tabela_{clean or 'Atualizada'}"
 
 
 def find_latest_dated_worksheet(sh: gspread.Spreadsheet) -> tuple[gspread.Worksheet, list[str]]:
@@ -427,17 +446,20 @@ def build_updated_local_excel(
         for r in sorted(rows_to_remove, reverse=True):
             ws.delete_rows(r, 1)
 
-    # Recalcula última linha preenchida após exclusão e reajusta referências de linha nas fórmulas
+    # Recalcula última linha com dados (A:F) e reajusta fórmulas em TODAS as linhas (inclusive linhas-modelo vazias)
     new_last_row = 1
     for r in range(2, ws.max_row + 1):
-        if any(ws.cell(r, c).value is not None and str(ws.cell(r, c).value).strip() != "" for c in range(1, 7)):
+        has_data = any(
+            ws.cell(r, c).value is not None and str(ws.cell(r, c).value).strip() != ""
+            for c in range(1, 7)
+        )
+        if has_data:
             new_last_row = r
-            # Atualiza fórmulas da linha r para apontarem para a própria linha r
-            for c_idx in (3, 7, 8, 9):
-                val = str(ws.cell(r, c_idx).value or "")
-                if val.startswith("="):
-                    val = re.sub(r"\b([A-I])\d+\b", lambda m: f"{m.group(1)}{r}", val)
-                    ws.cell(r, c_idx).value = val
+        for c_idx in (3, 7, 8, 9):
+            val = str(ws.cell(r, c_idx).value or "")
+            if val.startswith("="):
+                val = re.sub(r"\b([A-I])\d+\b", lambda m: f"{m.group(1)}{r}", val)
+                ws.cell(r, c_idx).value = val
 
     _normalize_existing_formulas_for_excel(ws, new_last_row)
 
@@ -466,21 +488,27 @@ def build_updated_local_excel(
     _apply_situacao_wrap_and_height(ws, final_row)
 
     if final_row >= 2:
-        if "PlanilhaAtualizada" in ws.tables:
-            tbl = ws.tables["PlanilhaAtualizada"]
+        excel_tbl_name = format_excel_table_name(raw_target)
+        existing_ws_tables = list(ws.tables.values())
+        if existing_ws_tables:
+            tbl = existing_ws_tables[0]
             tbl.ref = f"A1:I{final_row}"
             if tbl.autoFilter is not None:
                 tbl.autoFilter.ref = f"A1:I{final_row}"
-        elif "PlanilhaAtualizada" in src_ws.tables:
-            # wb.copy_worksheet() do openpyxl não clona objetos Table; recria na nova aba datada
-            orig_tbl = src_ws.tables["PlanilhaAtualizada"]
-            # Garante nome único de tabela no workbook caso src_ws também mantenha a original
-            new_tbl_name = (
-                "PlanilhaAtualizada"
-                if ws is src_ws
-                else f"PlanilhaAtualizada_{new_tab_name.replace('-', '_')}"
-            )
-            cloned_tbl = Table(displayName=new_tbl_name, ref=f"A1:I{final_row}")
+        elif src_ws.tables:
+            # wb.copy_worksheet() do openpyxl não clona objetos Table; recria com o nome da nova data
+            orig_tbl = list(src_ws.tables.values())[0]
+            used_names = {
+                t_name
+                for s in wb.worksheets
+                for t_name in s.tables.keys()
+            }
+            candidate_name = excel_tbl_name
+            suffix = 2
+            while candidate_name in used_names:
+                candidate_name = f"{excel_tbl_name}_{suffix}"
+                suffix += 1
+            cloned_tbl = Table(displayName=candidate_name, ref=f"A1:I{final_row}")
             if orig_tbl.tableStyleInfo is not None:
                 cloned_tbl.tableStyleInfo = copy(orig_tbl.tableStyleInfo)
             else:
@@ -763,38 +791,27 @@ def apply_changes_to_sheets(
         if ws.row_count < end_row:
             ws.add_rows(end_row - ws.row_count + 10)
 
+        # Grava fórmulas explícitas em C, G, H e I para cada nova linha (evita copiar valores fixos
+        # manuais da última linha existente, como LOCAGORA, caso ela não possua fórmula em G)
         new_rows_values = []
         for offset, row in novas_selected.iterrows():
             r_idx = start_row + offset
-            if effective_last_row >= 2:
-                new_rows_values.append(
-                    [
-                        row["Placa"],
-                        row["Associação"],
-                        _sheets_col_c_formula(r_idx, default_else=situacao_default_else),
-                        row["Status"],
-                        row["Sistema"],
-                        row["Data envio base"],
-                    ]
-                )
-            else:
-                new_rows_values.append(
-                    [
-                        row["Placa"],
-                        row["Associação"],
-                        _sheets_col_c_formula(r_idx, default_else=situacao_default_else),
-                        row["Status"],
-                        row["Sistema"],
-                        row["Data envio base"],
-                        _sheets_col_g_formula(r_idx),
-                        _sheets_col_h_formula(r_idx),
-                        _sheets_col_i_formula(r_idx),
-                    ]
-                )
+            new_rows_values.append(
+                [
+                    row["Placa"],
+                    row["Associação"],
+                    _sheets_col_c_formula(r_idx, default_else=situacao_default_else),
+                    row["Status"],
+                    row["Sistema"],
+                    row["Data envio base"],
+                    _sheets_col_g_formula(r_idx),
+                    _sheets_col_h_formula(r_idx),
+                    _sheets_col_i_formula(r_idx),
+                ]
+            )
 
-        target_col_end = "F" if effective_last_row >= 2 else "I"
         ws.batch_update(
-            [{"range": f"A{start_row}:{target_col_end}{end_row}", "values": new_rows_values}],
+            [{"range": f"A{start_row}:I{end_row}", "values": new_rows_values}],
             value_input_option="USER_ENTERED",
         )
 
@@ -806,47 +823,26 @@ def apply_changes_to_sheets(
             src_idx = effective_last_row - 1
             dst_start_idx = start_row - 1
             dst_end_idx = end_row
-            requests.extend(
-                [
-                    {
-                        "copyPaste": {
-                            "source": {
-                                "sheetId": ws.id,
-                                "startRowIndex": src_idx,
-                                "endRowIndex": src_idx + 1,
-                                "startColumnIndex": 0,
-                                "endColumnIndex": 9,
-                            },
-                            "destination": {
-                                "sheetId": ws.id,
-                                "startRowIndex": dst_start_idx,
-                                "endRowIndex": dst_end_idx,
-                                "startColumnIndex": 0,
-                                "endColumnIndex": 9,
-                            },
-                            "pasteType": "PASTE_FORMAT",
-                        }
-                    },
-                    {
-                        "copyPaste": {
-                            "source": {
-                                "sheetId": ws.id,
-                                "startRowIndex": src_idx,
-                                "endRowIndex": src_idx + 1,
-                                "startColumnIndex": 6,
-                                "endColumnIndex": 9,
-                            },
-                            "destination": {
-                                "sheetId": ws.id,
-                                "startRowIndex": dst_start_idx,
-                                "endRowIndex": dst_end_idx,
-                                "startColumnIndex": 6,
-                                "endColumnIndex": 9,
-                            },
-                            "pasteType": "PASTE_FORMULA",
-                        }
-                    },
-                ]
+            requests.append(
+                {
+                    "copyPaste": {
+                        "source": {
+                            "sheetId": ws.id,
+                            "startRowIndex": src_idx,
+                            "endRowIndex": src_idx + 1,
+                            "startColumnIndex": 0,
+                            "endColumnIndex": 9,
+                        },
+                        "destination": {
+                            "sheetId": ws.id,
+                            "startRowIndex": dst_start_idx,
+                            "endRowIndex": dst_end_idx,
+                            "startColumnIndex": 0,
+                            "endColumnIndex": 9,
+                        },
+                        "pasteType": "PASTE_FORMAT",
+                    }
+                }
             )
 
         requests.append(
@@ -870,36 +866,81 @@ def apply_changes_to_sheets(
         )
 
     table_expanded = False
+    table_renamed = False
+    target_table_name = format_google_table_name(new_tab_name)
     table_note = ""
 
-    # Atualiza o intervalo da Tabela nativa e sincroniza/limpa eventual basicFilter solto na nova aba
+    # Atualiza o intervalo E o nome da Tabela nativa ('Tabela DD.MM.AA') e limpa eventual basicFilter solto
     if final_table_end >= 2:
-        table_reqs: list[dict] = []
+        table_reqs_with_name: list[dict] = []
+        table_reqs_range_only: list[dict] = []
         filter_reqs: list[dict] = []
+        all_existing_table_names: set[str] = set()
+
         try:
-            meta = sh.fetch_sheet_metadata()
+            # Pequenas retentativas garantem que os metadados da tabela clonada por duplicate_sheet
+            # já estejam propagados na Google Sheets API
+            meta: dict = {}
+            target_sheet_meta: dict | None = None
+            for attempt in range(3):
+                meta = sh.fetch_sheet_metadata()
+                for sheet_meta in meta.get("sheets", []):
+                    if sheet_meta.get("properties", {}).get("sheetId") == ws.id:
+                        target_sheet_meta = sheet_meta
+                        break
+                if target_sheet_meta and target_sheet_meta.get("tables"):
+                    break
+                if attempt < 2:
+                    time.sleep(0.6)
+
             for sheet_meta in meta.get("sheets", []):
-                if sheet_meta.get("properties", {}).get("sheetId") == ws.id:
-                    if sheet_meta.get("basicFilter") is not None:
-                        filter_reqs.append({"clearBasicFilter": {"sheetId": ws.id}})
-                    for tbl in sheet_meta.get("tables", []):
-                        table_reqs.append(
-                            {
-                                "updateTable": {
-                                    "table": {
-                                        "tableId": tbl["tableId"],
-                                        "range": {
-                                            "sheetId": ws.id,
-                                            "startRowIndex": 0,
-                                            "endRowIndex": final_table_end,
-                                            "startColumnIndex": 0,
-                                            "endColumnIndex": 9,
-                                        },
-                                    },
-                                    "fields": "range",
-                                }
+                for tbl in sheet_meta.get("tables", []):
+                    if tbl.get("name"):
+                        all_existing_table_names.add(tbl["name"])
+
+            # Garante nome único no arquivo caso já exista outra tabela com o mesmo nome
+            resolved_table_name = target_table_name
+            suffix = 2
+            while resolved_table_name in all_existing_table_names:
+                resolved_table_name = f"{target_table_name} ({suffix})"
+                suffix += 1
+            target_table_name = resolved_table_name
+
+            if target_sheet_meta is not None:
+                if target_sheet_meta.get("basicFilter") is not None:
+                    filter_reqs.append({"clearBasicFilter": {"sheetId": ws.id}})
+                for idx_t, tbl in enumerate(target_sheet_meta.get("tables", [])):
+                    t_name = target_table_name if idx_t == 0 else f"{target_table_name}_{idx_t + 1}"
+                    t_range = {
+                        "sheetId": ws.id,
+                        "startRowIndex": 0,
+                        "endRowIndex": final_table_end,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": 9,
+                    }
+                    table_reqs_with_name.append(
+                        {
+                            "updateTable": {
+                                "table": {
+                                    "tableId": tbl["tableId"],
+                                    "name": t_name,
+                                    "range": t_range,
+                                },
+                                "fields": "name,range",
                             }
-                        )
+                        }
+                    )
+                    table_reqs_range_only.append(
+                        {
+                            "updateTable": {
+                                "table": {
+                                    "tableId": tbl["tableId"],
+                                    "range": t_range,
+                                },
+                                "fields": "range",
+                            }
+                        }
+                    )
         except Exception as exc:
             table_note = f"Não foi possível ler metadados da tabela: {exc}"
 
@@ -909,12 +950,21 @@ def apply_changes_to_sheets(
             except Exception:
                 pass
 
-        if table_reqs:
+        if table_reqs_with_name:
             try:
-                sh.batch_update({"requests": table_reqs})
+                sh.batch_update({"requests": table_reqs_with_name})
                 table_expanded = True
-            except Exception as exc:
-                table_note = f"updateTable não aplicado pela API ({exc}); ajuste o intervalo da tabela se necessário."
+                table_renamed = True
+            except Exception:
+                # Fallback: tenta expandir ao menos o intervalo caso a API rejeite alteração de nome
+                try:
+                    sh.batch_update({"requests": table_reqs_range_only})
+                    table_expanded = True
+                    table_note = (
+                        f"Tabela expandida até a última linha (renomeie manualmente para '{target_table_name}' se necessário)."
+                    )
+                except Exception as exc2:
+                    table_note = f"updateTable não aplicado pela API ({exc2}); ajuste o intervalo e o nome para '{target_table_name}'."
         elif not table_note:
             table_note = "Nenhuma tabela nativa encontrada na nova aba (filtro de aba limpo se havia)."
 
@@ -924,10 +974,12 @@ def apply_changes_to_sheets(
     return {
         "backup_tab": backup_tab_name,
         "new_tab": new_tab_name,
+        "table_name": target_table_name,
         "removed_prev_retired": removed_prev_count,
         "novas": novas_count,
         "saidas": saidas_count,
         "agendados_existentes": agend_exist_count,
         "table_expanded": table_expanded,
+        "table_renamed": table_renamed,
         "table_note": table_note,
     }

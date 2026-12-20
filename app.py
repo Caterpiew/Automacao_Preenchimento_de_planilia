@@ -16,8 +16,8 @@ from sheets_sync import (
     load_sheet_data,
 )
 
-st.set_page_config(page_title="Conciliador de Base (v9)", layout="wide")
-st.title("Conciliador de Veículos na Base, Em Andamento & Agendamentos (v9)")
+st.set_page_config(page_title="Conciliador de Base (v10)", layout="wide")
+st.title("Conciliador de Veículos na Base, Em Andamento & Agendamentos (v10)")
 st.caption(
     "Lê automaticamente a aba datada mais recente como backup intacto e gera uma nova aba com a data atual (DD/MM/AAAA)."
 )
@@ -98,7 +98,7 @@ contacts_hash = hashlib.md5(str(sorted(contacts.items())).encode("utf-8")).hexdi
 sig_raw = (
     hashlib.md5(pdf_bytes).hexdigest()
     + hashlib.md5(xlsx_bytes).hexdigest()
-    + f"|v9|{fonte_planilha}|{source_tab}|{sistema}|{include_blank_sistema}|{len(df_sheet)}|{contacts_hash}|{target_tab_date.strip()}"
+    + f"|v10|{fonte_planilha}|{source_tab}|{sistema}|{include_blank_sistema}|{len(df_sheet)}|{contacts_hash}|{target_tab_date.strip()}"
 )
 
 if st.session_state.get("active_context_sig") != sig_raw:
@@ -362,11 +362,12 @@ else:
                 st.cache_data.clear()
                 st.session_state.pop("confirmed_signature", None)
                 st.session_state["last_created_tab"] = summary["new_tab"]
-                tbl_status = (
-                    "Tabela expandida até a última linha"
-                    if summary.get("table_expanded")
-                    else (summary.get("table_note") or "Intervalo revisado")
-                )
+                if summary.get("table_expanded") and summary.get("table_renamed"):
+                    tbl_status = f"Tabela '{summary.get('table_name')}' renomeada e expandida até a última linha"
+                elif summary.get("table_expanded"):
+                    tbl_status = summary.get("table_note") or "Tabela expandida até a última linha"
+                else:
+                    tbl_status = summary.get("table_note") or "Intervalo revisado"
                 st.success(
                     f"Concluído! Aba `{summary['backup_tab']}` mantida intacta como backup | "
                     f"Nova aba criada: `{summary['new_tab']}` | "

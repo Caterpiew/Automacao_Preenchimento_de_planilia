@@ -372,7 +372,7 @@ def prepare_reconciliation(
                     f"Divergência de associação na linha {int(row['excel_row'])} (`{placa}`): "
                     f"planilha=`{row['Associação']}` vs PDF=`{pdf_rec.associacao}`."
                 )
-            if row["status_lower"] in {"retirado da base", "retirada realizada"}:
+            if row["status_lower"] == "retirada realizada":
                 alertas_gerais.append(
                     f"Possível reentrada na base: placa `{placa}` está como `{row['Status']}` "
                     f"(linha {int(row['excel_row'])}), mas voltou a aparecer em Veículos na Base "
