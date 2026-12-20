@@ -4,7 +4,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 SPREADSHEET_ID = os.getenv("SPREADSHEET_ID", "").strip()
-MAIN_WORKSHEET = os.getenv("MAIN_WORKSHEET", "Placas_Registro").strip()
+# Fallback apenas caso a planilha ainda não possua nenhuma aba no formato DD/MM/AAAA
+MAIN_WORKSHEET = os.getenv("MAIN_WORKSHEET", "01/12/2026").strip()
 CONTACTS_WORKSHEET = os.getenv("CONTACTS_WORKSHEET", "Contatos_Associacoes").strip()
 GOOGLE_CREDENTIALS_PATH = os.getenv("GOOGLE_CREDENTIALS_PATH", "credentials.json").strip()
 

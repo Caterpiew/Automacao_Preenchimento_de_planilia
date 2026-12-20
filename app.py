@@ -16,11 +16,10 @@ from sheets_sync import (
     load_sheet_data,
 )
 
-st.set_page_config(page_title="Conciliador de Base (v6)", layout="wide")
-st.title("Conciliador de Veículos na Base, Em Andamento & Agendamentos (v6)")
+st.set_page_config(page_title="Conciliador de Base (v7)", layout="wide")
+st.title("Conciliador de Veículos na Base, Em Andamento & Agendamentos (v7)")
 st.caption(
-    "Lê 'Serviços Em Andamento', 'Serviços Agendados' e 'Veículos na Base' (somente Serviço = REBOQUE), "
-    "valida duplicidades e gera a planilha após sua confirmação (OK)."
+    "Lê automaticamente a aba datada mais recente como backup intacto e gera uma nova aba com a data atual (DD/MM/AAAA)."
 )
 
 with st.sidebar:
@@ -31,6 +30,11 @@ with st.sidebar:
         index=0,
     )
     sistema = st.selectbox("Sistema do PDF", options=["SAME", "MCK"], index=0)
+    target_tab_date = st.text_input(
+        "Nome da nova aba (DD/MM/AAAA)",
+        value=datetime.now().strftime("%d/%m/%Y"),
+        help="Padrão: data atual. A aba anterior mais recente será mantida intacta como backup.",
+    )
     include_blank_sistema = st.checkbox(
         "Incluir linhas com 'Sistema' em branco nas saídas",
         value=False,
@@ -41,12 +45,11 @@ with st.sidebar:
         options=["", "Sem ctt"],
         format_func=lambda x: "(em branco)" if x == "" else x,
     )
-    create_backup = st.checkbox("Criar aba de backup antes de gravar (Google Sheets)", value=True)
     if st.button("Recarregar dados do Google Sheets"):
         st.cache_data.clear()
         st.session_state.pop("confirmed_signature", None)
         st.session_state.pop("confirmed_dups", None)
-        st.session_state.pop("sheets_applied_ok", None)
+        st.session_state.pop("last_created_tab", None)
 
 uploaded_xlsx = None
 if fonte_planilha == "Arquivo Excel Local (Modo Teste)":
@@ -72,22 +75,30 @@ xlsx_bytes = uploaded_xlsx.getvalue() if uploaded_xlsx else b""
 
 try:
     if fonte_planilha == "Google Sheets (Online)":
-        df_sheet, contacts, last_data_row, contact_values = _cached_load_sheet()
+        df_sheet, contacts, last_data_row, contact_values, source_tab, dated_tabs = _cached_load_sheet()
+        st.info(
+            f"Aba mais recente lida (será mantida intacta como backup): **`{source_tab}`** | "
+            f"Nova aba a ser criada: **`{target_tab_date.strip()}`**"
+            + (f" | Histórico de abas datadas: {', '.join(dated_tabs)}" if dated_tabs else "")
+        )
     else:
         if not uploaded_xlsx:
             st.info("Envie também o arquivo .xlsx local para executar a conciliação.")
             st.stop()
-        df_sheet, contacts, last_data_row, contact_values = load_local_excel_data(xlsx_bytes)
+        df_sheet, contacts, last_data_row, contact_values, source_tab = load_local_excel_data(xlsx_bytes)
+        st.info(
+            f"Aba lida no arquivo local: **`{source_tab}`** | "
+            f"Nova aba a ser criada no download: **`{target_tab_date.strip()}`**"
+        )
 except Exception as e:
     st.error(f"Erro ao carregar a planilha: {e}")
     st.stop()
 
-# Inclui hash de contacts na assinatura para refletir imediatamente edições em Contatos_Associacoes
 contacts_hash = hashlib.md5(str(sorted(contacts.items())).encode("utf-8")).hexdigest()
 sig_raw = (
     hashlib.md5(pdf_bytes).hexdigest()
     + hashlib.md5(xlsx_bytes).hexdigest()
-    + f"|v6|{fonte_planilha}|{sistema}|{include_blank_sistema}|{len(df_sheet)}|{contacts_hash}"
+    + f"|v7|{fonte_planilha}|{source_tab}|{sistema}|{include_blank_sistema}|{len(df_sheet)}|{contacts_hash}"
 )
 
 report = parse_complete_pdf(BytesIO(pdf_bytes), known_associations=set(contacts.keys()))
@@ -106,7 +117,6 @@ prepared = prepare_reconciliation(
     include_blank_sistema=include_blank_sistema,
 )
 
-# Painel de Auditoria da Leitura (somente Serviço = REBOQUE)
 c1, c2, c3, c4, c5, c6, c7 = st.columns(7)
 c1.metric("Linhas planilha", prepared.stats["planilha_linhas"])
 c2.metric("Base (únicas)", prepared.stats["pdf_base_unicas"])
@@ -299,6 +309,7 @@ if fonte_planilha == "Arquivo Excel Local (Modo Teste)":
         last_data_row=last_data_row,
         situacao_default_else=situacao_padrao,
         updated_contact_values=contact_values,
+        target_tab_date=target_tab_date.strip(),
     )
     col_a, col_b = st.columns(2)
     with col_a:
@@ -327,32 +338,33 @@ else:
     col_a, col_b = st.columns(2)
     with col_a:
         if st.button(
-            "Aplicar alterações no Google Sheets",
+            f"Criar nova aba '{target_tab_date.strip()}' no Google Sheets",
             type="primary",
             disabled=not allow_write,
         ):
-            with st.spinner("Gravando alterações no Google Sheets..."):
-                summary = apply_changes_to_sheets(
-                    df_novas=edited_novas,
-                    df_saidas=edited_saidas,
-                    df_agend_exist=edited_agend_exist,
-                    last_data_row=last_data_row,
-                    create_backup=create_backup,
-                    situacao_default_else=situacao_padrao,
+            try:
+                with st.spinner(
+                    f"Mantendo '{source_tab}' intacta como backup e criando '{target_tab_date.strip()}'..."
+                ):
+                    summary = apply_changes_to_sheets(
+                        df_novas=edited_novas,
+                        df_saidas=edited_saidas,
+                        df_agend_exist=edited_agend_exist,
+                        last_data_row=last_data_row,
+                        situacao_default_else=situacao_padrao,
+                        target_tab_date=target_tab_date.strip(),
+                    )
+                st.cache_data.clear()
+                st.session_state.pop("confirmed_signature", None)
+                st.session_state["last_created_tab"] = summary["new_tab"]
+                st.success(
+                    f"Concluído! Aba `{summary['backup_tab']}` mantida intacta como backup | "
+                    f"Nova aba criada: `{summary['new_tab']}` | "
+                    f"Novas: {summary['novas']} | Retiradas: {summary['saidas']} | "
+                    f"Agendadas (linhas existentes): {summary['agendados_existentes']}"
                 )
-            st.cache_data.clear()
-            st.session_state.pop("confirmed_signature", None)
-            st.session_state["sheets_applied_ok"] = True
-            st.success(
-                f"Concluído! Novas: {summary['novas']} | "
-                f"Retiradas: {summary['saidas']} | "
-                f"Agendadas (linhas existentes): {summary['agendados_existentes']}"
-                + (
-                    f" | Backup criado: `{summary['backup_tab']}`"
-                    if summary["backup_tab"]
-                    else ""
-                )
-            )
+            except Exception as e:
+                st.error(f"Erro ao criar aba no Google Sheets: {e}")
     with col_b:
         st.download_button(
             label="Baixar Resumo da Conciliação e Duplicidades (.xlsx)",
@@ -366,8 +378,10 @@ else:
         "fórmulas preservadas e quebra de texto na coluna Situação):"
     )
     if st.button("Preparar download da Planilha Completa Atualizada (.xlsx)"):
-        with st.spinner("Gerando .xlsx completo a partir do Google Sheets..."):
-            online_xlsx_bytes = export_updated_sheets_as_xlsx()
+        with st.spinner("Gerando .xlsx completo a partir da aba mais recente do Google Sheets..."):
+            online_xlsx_bytes = export_updated_sheets_as_xlsx(
+                tab_name=st.session_state.get("last_created_tab")
+            )
         st.download_button(
             label="Baixar Planilha Completa Atualizada (.xlsx)",
             data=online_xlsx_bytes,

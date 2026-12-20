@@ -1,11 +1,11 @@
-# v6
+# v7
 
-Foco em preservar a formatação da planilha ao exportar e gravar dados.
+Transição para histórico por abas datadas.
 
 ## O que mudou
-- Quebra de texto e ajuste de altura dinâmica na coluna Situação (C).
-- Sincronização da aba Contatos_Associacoes na planilha exportada.
-- Correção de fórmulas quebradas (`__xludf.DUMMYFUNCTION`) ao baixar o `.xlsx`.
+- O programa passou a ler a aba datada mais recente (`DD/MM/AAAA`) e mantê-la intacta como backup.
+- Criação de uma nova aba com a data atual para receber as alterações.
+- Baixa automática de veículos com status Retirada agendada que não estão mais na base.
 
 ## Como rodar
 ```bash

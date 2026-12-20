@@ -4,6 +4,7 @@ from copy import copy
 from datetime import datetime
 from io import BytesIO
 import math
+import re
 
 import gspread
 import openpyxl
@@ -19,6 +20,8 @@ from config import (
     SPREADSHEET_ID,
 )
 
+DATE_TAB_PATTERN = re.compile(r"^(\d{2})[/\-](\d{2})[/\-](\d{4})$")
+
 
 def _open_spreadsheet() -> gspread.Spreadsheet:
     if not SPREADSHEET_ID:
@@ -27,10 +30,45 @@ def _open_spreadsheet() -> gspread.Spreadsheet:
     return gc.open_by_key(SPREADSHEET_ID)
 
 
-def load_sheet_data() -> tuple[pd.DataFrame, dict[str, str], int, list[list[str]]]:
-    """Lê a aba principal e todas as linhas brutas de Contatos_Associacoes do Google Sheets."""
+def parse_tab_date(title: str) -> datetime | None:
+    """Converte títulos de aba no formato DD/MM/AAAA (ou DD-MM-AAAA) em datetime."""
+    m = DATE_TAB_PATTERN.match(str(title).strip())
+    if not m:
+        return None
+    try:
+        return datetime.strptime(f"{m.group(1)}/{m.group(2)}/{m.group(3)}", "%d/%m/%Y")
+    except ValueError:
+        return None
+
+
+def find_latest_dated_worksheet(sh: gspread.Spreadsheet) -> tuple[gspread.Worksheet, list[str]]:
+    """
+    Localiza a aba com a data mais recente (formato DD/MM/AAAA) no Google Sheets.
+    Retorna (worksheet_mais_recente, lista_de_abas_datadas_ordenadas).
+    Caso nenhuma aba esteja no formato DD/MM/AAAA, usa MAIN_WORKSHEET como fallback.
+    """
+    dated: list[tuple[datetime, gspread.Worksheet]] = []
+    for ws in sh.worksheets():
+        dt = parse_tab_date(ws.title)
+        if dt is not None:
+            dated.append((dt, ws))
+
+    if dated:
+        dated.sort(key=lambda item: (item[0], item[1].index))
+        ordered_names = [ws.title for _, ws in dated]
+        return dated[-1][1], ordered_names
+
+    ws_fallback = sh.worksheet(MAIN_WORKSHEET)
+    return ws_fallback, []
+
+
+def load_sheet_data() -> tuple[pd.DataFrame, dict[str, str], int, list[list[str]], str, list[str]]:
+    """
+    Lê a aba datada mais recente (ex.: '01/12/2026') e Contatos_Associacoes do Google Sheets.
+    Retorna: (df, contacts, last_data_row, contact_values, source_tab_name, all_dated_tabs)
+    """
     sh = _open_spreadsheet()
-    ws_main = sh.worksheet(MAIN_WORKSHEET)
+    ws_main, dated_tabs = find_latest_dated_worksheet(sh)
     ws_contacts = sh.worksheet(CONTACTS_WORKSHEET)
 
     contact_values = ws_contacts.get_all_values()
@@ -47,7 +85,7 @@ def load_sheet_data() -> tuple[pd.DataFrame, dict[str, str], int, list[list[str]
             "Placa", "Associação", "Situação", "Status", "Sistema",
             "Data envio base", "Fazer contato", "Mandar e-mail?", "e-mail",
         ]
-        return pd.DataFrame(columns=headers + ["excel_row"]), contacts, 1, contact_values
+        return pd.DataFrame(columns=headers + ["excel_row"]), contacts, 1, contact_values, ws_main.title, dated_tabs
 
     headers = main_values[0][:9]
     records = []
@@ -62,13 +100,28 @@ def load_sheet_data() -> tuple[pd.DataFrame, dict[str, str], int, list[list[str]
             last_data_row = idx
 
     df = pd.DataFrame(records) if records else pd.DataFrame(columns=headers + ["excel_row"])
-    return df, contacts, last_data_row, contact_values
+    return df, contacts, last_data_row, contact_values, ws_main.title, dated_tabs
 
 
-def load_local_excel_data(xlsx_bytes: bytes) -> tuple[pd.DataFrame, dict[str, str], int, list[list[str]]]:
+def load_local_excel_data(xlsx_bytes: bytes) -> tuple[pd.DataFrame, dict[str, str], int, list[list[str]], str]:
     """Modo offline/teste: lê a planilha a partir dos bytes de um arquivo .xlsx local."""
     wb = openpyxl.load_workbook(BytesIO(xlsx_bytes), data_only=True)
-    ws_main = wb[MAIN_WORKSHEET] if MAIN_WORKSHEET in wb.sheetnames else wb.active
+
+    # Se houver abas datadas DD/MM/AAAA no .xlsx local, usa a mais recente; senão MAIN_WORKSHEET ou ativa
+    dated_local = []
+    for name in wb.sheetnames:
+        dt = parse_tab_date(name)
+        if dt is not None:
+            dated_local.append((dt, name))
+    if dated_local:
+        dated_local.sort(key=lambda item: item[0])
+        chosen_name = dated_local[-1][1]
+        ws_main = wb[chosen_name]
+    elif MAIN_WORKSHEET in wb.sheetnames:
+        ws_main = wb[MAIN_WORKSHEET]
+    else:
+        ws_main = wb.active
+
     contacts: dict[str, str] = {}
     contact_values: list[list[str]] = []
 
@@ -107,7 +160,7 @@ def load_local_excel_data(xlsx_bytes: bytes) -> tuple[pd.DataFrame, dict[str, st
             last_data_row = r
 
     df = pd.DataFrame(records) if records else pd.DataFrame(columns=headers + ["excel_row"])
-    return df, contacts, last_data_row, contact_values
+    return df, contacts, last_data_row, contact_values, ws_main.title
 
 
 def _excel_col_c_formula(row_idx: int, default_else: str = "") -> str:
@@ -212,14 +265,10 @@ def _estimate_situacao_display_text(cell_val, assoc_val) -> str:
     if assoc_clean in AUTO_RETIRADA_ASSOCIATIONS:
         return "Associação responsável pela retirada"
 
-    # Extrai o texto do ramo falso da fórmula =IF(OR(...), "Associação responsável...", "TEXTO_AQUI")
     literals = re.findall(r'"([^"]*)"', s)
     if literals:
         return literals[-1]
     return s
-
-
-import re
 
 
 def _apply_situacao_wrap_and_height(ws, max_row: int) -> None:
@@ -242,7 +291,6 @@ def _apply_situacao_wrap_and_height(ws, max_row: int) -> None:
         if not visible_text:
             continue
 
-        # Calcula número de linhas considerando quebras explícitas e largura da coluna C
         total_lines = 0
         for paragraph in visible_text.splitlines() or [visible_text]:
             total_lines += max(1, math.ceil(len(paragraph) / chars_per_line))
@@ -254,7 +302,7 @@ def _apply_situacao_wrap_and_height(ws, max_row: int) -> None:
 
 
 def _sync_contacts_worksheet(wb: openpyxl.Workbook, contact_values: list[list[str]]) -> None:
-    """Atualiza a aba Contatos_Associacoes do workbook com os contatos mais recentes do Google Sheets."""
+    """Atualiza a aba Contatos_Associacoes do workbook com os contatos mais recentes."""
     if not contact_values:
         return
 
@@ -296,12 +344,10 @@ def _normalize_existing_formulas_for_excel(ws, max_row: int) -> None:
         if ws.cell(r, 1).value is None or str(ws.cell(r, 1).value).strip() == "":
             continue
 
-        # Coluna G: substitui apenas o wrapper __xludf.DUMMYFUNCTION mantendo a lógica original
         g_val = str(ws.cell(r, 7).value or "")
         if "__xludf" in g_val or "DUMMYFUNCTION" in g_val:
             ws.cell(r, 7).value = _excel_col_g_formula(r)
 
-        # Coluna I: garante que o VLOOKUP alcance até a linha 2000 caso novas associações sejam adicionadas
         i_val = str(ws.cell(r, 9).value or "")
         if i_val.startswith("=") and CONTACTS_WORKSHEET in i_val:
             ws.cell(r, 9).value = re.sub(
@@ -319,33 +365,52 @@ def build_updated_local_excel(
     last_data_row: int,
     situacao_default_else: str = "",
     updated_contact_values: list[list[str]] | None = None,
+    target_tab_date: str | None = None,
 ) -> bytes:
     """
-    Gera o arquivo .xlsx completo atualizado preservando todas as fórmulas pré-existentes,
-    sincronizando a aba Contatos_Associacoes (se fornecida) e aplicando quebra de texto
-    com altura dinâmica na coluna Situação (C).
+    Gera o arquivo .xlsx completo atualizado preservando a aba original intacta como backup
+    e criando a nova aba datada (DD/MM/AAAA) com as alterações aplicadas.
     """
     wb = openpyxl.load_workbook(BytesIO(original_xlsx_bytes))
-    ws = wb[MAIN_WORKSHEET] if MAIN_WORKSHEET in wb.sheetnames else wb.active
 
-    # Sincroniza contatos atualizados (ex.: novos e-mails ou novas associações do Google Sheets)
+    # Localiza aba base mais recente
+    dated_local = []
+    for name in wb.sheetnames:
+        dt = parse_tab_date(name)
+        if dt is not None:
+            dated_local.append((dt, name))
+    if dated_local:
+        dated_local.sort(key=lambda item: item[0])
+        src_ws = wb[dated_local[-1][1]]
+    elif MAIN_WORKSHEET in wb.sheetnames:
+        src_ws = wb[MAIN_WORKSHEET]
+    else:
+        src_ws = wb.active
+
+    # Excel desktop não aceita "/" no nome da aba -> converte DD/MM/AAAA para DD-MM-AAAA no .xlsx local
+    raw_target = (target_tab_date or datetime.now().strftime("%d/%m/%Y")).strip()
+    new_tab_name = raw_target.replace("/", "-")
+    if new_tab_name == src_ws.title:
+        ws = src_ws
+    else:
+        if new_tab_name in wb.sheetnames:
+            del wb[new_tab_name]
+        ws = wb.copy_worksheet(src_ws)
+        ws.title = new_tab_name
+
     if updated_contact_values:
         _sync_contacts_worksheet(wb, updated_contact_values)
 
-    # Preserva e normaliza fórmulas existentes (sem sobrescrever anotações manuais)
     _normalize_existing_formulas_for_excel(ws, last_data_row)
 
-    # 1. Aplica saídas (apenas coluna D)
     if not df_saidas.empty:
         for _, row in df_saidas[df_saidas["Aplicar"] == True].iterrows():
             ws.cell(int(row["Linha"]), 4).value = "Retirado da base"
 
-    # 2. Aplica agendamentos em linhas existentes (apenas coluna D)
     if not df_agend_exist.empty:
         for _, row in df_agend_exist[df_agend_exist["Aplicar"] == True].iterrows():
             ws.cell(int(row["Linha"]), 4).value = row["Novo Status"]
 
-    # 3. Insere novas entradas aprovadas
     cur_row = last_data_row + 1
     if not df_novas.empty:
         selected_novas = df_novas[df_novas["Aplicar"] == True]
@@ -367,8 +432,6 @@ def build_updated_local_excel(
             cur_row += 1
 
     final_row = max(last_data_row, cur_row - 1)
-
-    # Aplica quebra de texto e altura automática na coluna Situação (C) em toda a tabela
     _apply_situacao_wrap_and_height(ws, final_row)
 
     if "PlanilhaAtualizada" in ws.tables and final_row >= 2:
@@ -383,13 +446,16 @@ def build_updated_local_excel(
     return buf.getvalue()
 
 
-def export_updated_sheets_as_xlsx() -> bytes:
+def export_updated_sheets_as_xlsx(tab_name: str | None = None) -> bytes:
     """
-    Baixa a planilha completa diretamente do Google Sheets (já com as fórmulas e a aba
-    Contatos_Associacoes atualizadas) e aplica quebra de texto + altura automática na coluna Situação.
+    Baixa a planilha completa diretamente do Google Sheets (lendo a aba datada mais recente
+    e a aba Contatos_Associacoes) com fórmulas preservadas e quebra de texto na coluna Situação.
     """
     sh = _open_spreadsheet()
-    ws_main_gs = sh.worksheet(MAIN_WORKSHEET)
+    if tab_name:
+        ws_main_gs = sh.worksheet(tab_name)
+    else:
+        ws_main_gs, _ = find_latest_dated_worksheet(sh)
     ws_contacts_gs = sh.worksheet(CONTACTS_WORKSHEET)
 
     main_formulas = ws_main_gs.get_all_values(value_render_option="FORMULA")
@@ -398,7 +464,8 @@ def export_updated_sheets_as_xlsx() -> bytes:
 
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.title = MAIN_WORKSHEET
+    # Excel não permite "/" em nomes de aba dentro do .xlsx -> usa "-" no nome da aba exportada
+    ws.title = ws_main_gs.title.replace("/", "-")
 
     header_fill = PatternFill("solid", fgColor="0B6E75")
     header_font = Font(bold=True, color="FFFFFF")
@@ -438,7 +505,6 @@ def export_updated_sheets_as_xlsx() -> bytes:
     for col_letter, width in col_widths.items():
         ws.column_dimensions[col_letter].width = width
 
-    # Ajusta altura da linha usando o texto real renderizado pelo Google Sheets na coluna C
     chars_per_line = 34
     for r_idx in range(2, last_row + 1):
         disp_row = main_display[r_idx - 1] if r_idx - 1 < len(main_display) else []
@@ -450,7 +516,6 @@ def export_updated_sheets_as_xlsx() -> bytes:
             )
             ws.row_dimensions[r_idx].height = max(22.5, total_lines * 15.5 + 6.0)
 
-    # Aba Contatos_Associacoes atualizada
     ws_c = wb.create_sheet(title=CONTACTS_WORKSHEET)
     for r_idx, row in enumerate(contact_values, start=1):
         for c_idx, val in enumerate(row[:2], start=1):
@@ -546,20 +611,36 @@ def apply_changes_to_sheets(
     df_saidas: pd.DataFrame,
     df_agend_exist: pd.DataFrame,
     last_data_row: int,
-    create_backup: bool = True,
     situacao_default_else: str = "",
+    target_tab_date: str | None = None,
 ) -> dict[str, str | int]:
     """
-    Aplica alterações cirurgicamente no Google Sheets via batch_update,
-    ativando quebra de texto na coluna Situação (C) para as linhas inseridas.
+    Mantém intacta a aba datada mais recente (que já funciona como backup) e cria uma nova aba
+    com o nome da data atual (ex.: '08/12/2026') contendo a relação atualizada dos veículos.
     """
     sh = _open_spreadsheet()
-    ws = sh.worksheet(MAIN_WORKSHEET)
+    ws_source, _ = find_latest_dated_worksheet(sh)
+    backup_tab_name = ws_source.title
 
-    backup_name = ""
-    if create_backup:
-        backup_name = f"Backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-        sh.duplicate_sheet(source_sheet_id=ws.id, new_sheet_name=backup_name)
+    new_tab_name = (target_tab_date or datetime.now().strftime("%d/%m/%Y")).strip()
+    if parse_tab_date(new_tab_name) is None:
+        raise ValueError(
+            f"O nome da nova aba ('{new_tab_name}') deve estar no formato DD/MM/AAAA (ex.: 08/12/2026)."
+        )
+
+    existing_titles = {w.title for w in sh.worksheets()}
+    if new_tab_name in existing_titles:
+        raise ValueError(
+            f"Já existe uma aba chamada '{new_tab_name}' na planilha. "
+            "Para não sobrescrever dados do mesmo dia, renomeie ou remova a aba existente antes de gerar novamente."
+        )
+
+    # Duplica a aba mais recente (mantendo a original intacta como backup)
+    ws = sh.duplicate_sheet(
+        source_sheet_id=ws_source.id,
+        insert_sheet_index=ws_source.index + 1,
+        new_sheet_name=new_tab_name,
+    )
 
     batch_payload: list[dict] = []
 
@@ -681,7 +762,6 @@ def apply_changes_to_sheets(
                 ]
             )
 
-        # Garante wrapStrategy=WRAP explícito na coluna Situação (C) para as linhas inseridas
         requests.append(
             {
                 "repeatCell": {
@@ -702,43 +782,42 @@ def apply_changes_to_sheets(
             }
         )
 
-        # Expande automaticamente a Tabela nativa do Google Sheets (PlanilhaAtualizada) até end_row
+        # Expande automaticamente a Tabela nativa do Google Sheets na nova aba até end_row
         try:
             meta = sh.fetch_sheet_metadata()
             for sheet_meta in meta.get("sheets", []):
                 if sheet_meta.get("properties", {}).get("sheetId") == ws.id:
                     for tbl in sheet_meta.get("tables", []):
-                        if tbl.get("name") == "PlanilhaAtualizada":
-                            requests.append(
-                                {
-                                    "updateTable": {
-                                        "table": {
-                                            "tableId": tbl["tableId"],
-                                            "range": {
-                                                "sheetId": ws.id,
-                                                "startRowIndex": 0,
-                                                "endRowIndex": end_row,
-                                                "startColumnIndex": 0,
-                                                "endColumnIndex": 9,
-                                            },
+                        requests.append(
+                            {
+                                "updateTable": {
+                                    "table": {
+                                        "tableId": tbl["tableId"],
+                                        "range": {
+                                            "sheetId": ws.id,
+                                            "startRowIndex": 0,
+                                            "endRowIndex": end_row,
+                                            "startColumnIndex": 0,
+                                            "endColumnIndex": 9,
                                         },
-                                        "fields": "range",
-                                    }
+                                    },
+                                    "fields": "range",
                                 }
-                            )
+                            }
+                        )
         except Exception:
             pass
 
         try:
             sh.batch_update({"requests": requests})
         except Exception:
-            # Fallback caso a API rejeite updateTable: aplica formatação, fórmulas e WRAP sem interromper
             fallback_reqs = [r for r in requests if "updateTable" not in r]
             if fallback_reqs:
                 sh.batch_update({"requests": fallback_reqs})
 
     return {
-        "backup_tab": backup_name,
+        "backup_tab": backup_tab_name,
+        "new_tab": new_tab_name,
         "novas": novas_count,
         "saidas": saidas_count,
         "agendados_existentes": agend_exist_count,
