@@ -304,13 +304,13 @@ def prepare_reconciliation(
 
     df_novas_sem_dup = pd.DataFrame(novas_sem_dup_rows)
 
-    # REGRA B — Saídas
+    # REGRA B — Saídas (Status == 'Está na base' ou 'Retirada agendada' na planilha, ausente em Veículos na Base)
     saidas_rows = []
     active_same_count = 0
 
     for _, row in df.iterrows():
         placa = row["placa_norm"]
-        if not placa or row["status_lower"] != "está na base":
+        if not placa or row["status_lower"] not in {"está na base", "retirada agendada"}:
             continue
 
         belongs_to_sistema = row["sistema_norm"] == sistema

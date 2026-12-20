@@ -701,7 +701,41 @@ def apply_changes_to_sheets(
                 }
             }
         )
-        sh.batch_update({"requests": requests})
+
+        # Expande automaticamente a Tabela nativa do Google Sheets (PlanilhaAtualizada) até end_row
+        try:
+            meta = sh.fetch_sheet_metadata()
+            for sheet_meta in meta.get("sheets", []):
+                if sheet_meta.get("properties", {}).get("sheetId") == ws.id:
+                    for tbl in sheet_meta.get("tables", []):
+                        if tbl.get("name") == "PlanilhaAtualizada":
+                            requests.append(
+                                {
+                                    "updateTable": {
+                                        "table": {
+                                            "tableId": tbl["tableId"],
+                                            "range": {
+                                                "sheetId": ws.id,
+                                                "startRowIndex": 0,
+                                                "endRowIndex": end_row,
+                                                "startColumnIndex": 0,
+                                                "endColumnIndex": 9,
+                                            },
+                                        },
+                                        "fields": "range",
+                                    }
+                                }
+                            )
+        except Exception:
+            pass
+
+        try:
+            sh.batch_update({"requests": requests})
+        except Exception:
+            # Fallback caso a API rejeite updateTable: aplica formatação, fórmulas e WRAP sem interromper
+            fallback_reqs = [r for r in requests if "updateTable" not in r]
+            if fallback_reqs:
+                sh.batch_update({"requests": fallback_reqs})
 
     return {
         "backup_tab": backup_name,

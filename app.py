@@ -16,8 +16,8 @@ from sheets_sync import (
     load_sheet_data,
 )
 
-st.set_page_config(page_title="Conciliador de Base (v5)", layout="wide")
-st.title("Conciliador de Veículos na Base, Em Andamento & Agendamentos (v5)")
+st.set_page_config(page_title="Conciliador de Base (v6)", layout="wide")
+st.title("Conciliador de Veículos na Base, Em Andamento & Agendamentos (v6)")
 st.caption(
     "Lê 'Serviços Em Andamento', 'Serviços Agendados' e 'Veículos na Base' (somente Serviço = REBOQUE), "
     "valida duplicidades e gera a planilha após sua confirmação (OK)."
@@ -87,7 +87,7 @@ contacts_hash = hashlib.md5(str(sorted(contacts.items())).encode("utf-8")).hexdi
 sig_raw = (
     hashlib.md5(pdf_bytes).hexdigest()
     + hashlib.md5(xlsx_bytes).hexdigest()
-    + f"|v5|{fonte_planilha}|{sistema}|{include_blank_sistema}|{len(df_sheet)}|{contacts_hash}"
+    + f"|v6|{fonte_planilha}|{sistema}|{include_blank_sistema}|{len(df_sheet)}|{contacts_hash}"
 )
 
 report = parse_complete_pdf(BytesIO(pdf_bytes), known_associations=set(contacts.keys()))
