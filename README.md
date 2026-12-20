@@ -1,11 +1,11 @@
-# v3
+# v4
 
-Atualização com leitura mais robusta de PDF e separação clara por seções.
+Ajuste nas regras de conciliação e controle de arquivos locais.
 
 ## O que mudou
-- Leitura separada de Serviços Em Andamento, Serviços Agendados e Veículos na Base.
-- Filtro estrito para considerar apenas registros com Serviço = REBOQUE.
-- Conferência de duplicidades em tela antes de gerar a planilha final.
+- Ignora seções de Pendentes e Acionados na leitura do PDF.
+- Normalização de placas e nomes de associações a partir da aba Contatos_Associacoes.
+- Opção para rodar em modo local enviando um arquivo `.xlsx` sem conectar no Google Sheets.
 
 ## Como rodar
 ```bash

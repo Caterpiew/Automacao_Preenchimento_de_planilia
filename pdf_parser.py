@@ -29,7 +29,6 @@ class ServiceRecord:
     associacao: str
     tomador_raw: str
     servico: str
-    prestador: str
     data_hora_ref: str  # Agendado para ou Abertura do Serviço
 
 
@@ -120,38 +119,37 @@ def _extract_servico(block: str) -> str:
         return ""
     scope = m_row.group(1)
 
-    # Caso 1: Label "Serviço" em linha própria (evita palavras como "SET SERVIÇO" ou "SERVIÇOS" no nome do prestador)
-    m_line = re.search(r"(?:^|\n)Serviço\s*\n\s*([^\n]+(?:\n[^\n]+)?)", scope, re.I)
+    # Remove telefones intercalados na mesma linha/coluna para não interferir na captura
+    scope_no_phones = re.sub(r"\(\d{2}\)[\d\s\-]+", "\n", scope)
+
+    # Caso 1: Label "Serviço" em linha própria (evita "SET SERVIÇO" / "SERVIÇOS" dentro do nome do prestador)
+    m_line = re.search(r"(?:^|\n)Serviço\s*\n\s*([^\n]+(?:\n[^\n]+)?)", scope_no_phones, re.I)
     if m_line:
-        val = m_line.group(1).strip().upper()
-        first_line = val.splitlines()[0].strip()
-        if first_line == ALLOWED_SERVICE:
-            return ALLOWED_SERVICE
-        return re.sub(r"\s+", " ", val).strip()
+        lines = [ln.strip().upper() for ln in m_line.group(1).splitlines() if ln.strip()]
+        if lines:
+            if lines[0] == ALLOWED_SERVICE:
+                return ALLOWED_SERVICE
+            return " ".join(lines)
 
-    # Caso 2: Cabeçalho colado "Telefone PrestadorServiço", onde o serviço vem logo após o telefone
-    m_after_phone = re.search(r"\(\d{2}\)[\d\s\-]+([A-ZÀ-Ú][^\n]*)", scope, re.I)
-    if m_after_phone:
-        return re.sub(r"\s+", " ", m_after_phone.group(1)).strip().upper()
+    # Caso 2: Label "Serviço" na mesma linha do valor (ex.: "Serviço REBOQUE")
+    m_inline = re.search(r"(?:^|\n|\s)Serviço\s+([A-ZÀ-Ú][^\n]*)", scope_no_phones, re.I)
+    if m_inline:
+        val = re.sub(r"\s+", " ", m_inline.group(1)).strip().upper()
+        if val == ALLOWED_SERVICE or not re.search(
+            r"\bTelefone Prestador\b", scope_no_phones[m_inline.start() :], re.I
+        ):
+            return val
 
-    # Caso 3: Cabeçalho colado "Telefone PrestadorServiço" sem prestador/telefone preenchidos (serviço na linha seguinte)
-    m_merged_hdr = re.search(r"Telefone Prestador\s*Serviço\s*\n\s*([^\n]+)", scope, re.I)
-    if m_merged_hdr:
-        return re.sub(r"\s+", " ", m_merged_hdr.group(1)).strip().upper()
+    # Caso 3: Cabeçalho colado "Telefone PrestadorServiço"
+    if re.search(r"Telefone Prestador\s*Serviço", scope, re.I):
+        m_after_phone = re.search(r"\(\d{2}\)[\d\s\-]+([A-ZÀ-Ú][^\n]*)", scope, re.I)
+        if m_after_phone:
+            return re.sub(r"\s+", " ", m_after_phone.group(1)).strip().upper()
+        m_merged_hdr = re.search(r"Telefone Prestador\s*Serviço\s*\n\s*([^\n]+)", scope, re.I)
+        if m_merged_hdr:
+            return re.sub(r"\s+", " ", m_merged_hdr.group(1)).strip().upper()
 
     return ""
-
-
-def _extract_prestador(block: str) -> str:
-    m_prest = re.search(
-        r"Nome Prestador\s*(?:Telefone Prestador)?\s*(.*?)\s*(?:Telefone Prestador|\bServiço\b|\(\d{2}\))",
-        block,
-        re.DOTALL,
-    )
-    if not m_prest:
-        return ""
-    prest = re.sub(r"Telefone Prestador|Serviço", "", m_prest.group(1), flags=re.I)
-    return re.sub(r"\s+", " ", prest).strip()
 
 
 def _extract_placa(block: str) -> str | None:
@@ -314,7 +312,6 @@ def parse_complete_pdf(
                     associacao=associacao,
                     tomador_raw=tomador_raw,
                     servico=servico,
-                    prestador=_extract_prestador(block),
                     data_hora_ref=data_ref,
                 )
             )
@@ -332,7 +329,6 @@ def parse_complete_pdf(
                     associacao=associacao,
                     tomador_raw=tomador_raw,
                     servico=servico,
-                    prestador=_extract_prestador(block),
                     data_hora_ref=data_ref,
                 )
             )

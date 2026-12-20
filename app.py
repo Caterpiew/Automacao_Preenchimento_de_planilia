@@ -15,8 +15,8 @@ from sheets_sync import (
     load_sheet_data,
 )
 
-st.set_page_config(page_title="Conciliador de Base (v3)", layout="wide")
-st.title("Conciliador de Veículos na Base, Em Andamento & Agendamentos (v3)")
+st.set_page_config(page_title="Conciliador de Base (v4)", layout="wide")
+st.title("Conciliador de Veículos na Base, Em Andamento & Agendamentos (v4)")
 st.caption(
     "Lê 'Serviços Em Andamento', 'Serviços Agendados' e 'Veículos na Base' (somente Serviço = REBOQUE), "
     "valida duplicidades e gera a planilha após sua confirmação (OK)."
@@ -83,7 +83,7 @@ except Exception as e:
 sig_raw = (
     hashlib.md5(pdf_bytes).hexdigest()
     + hashlib.md5(xlsx_bytes).hexdigest()
-    + f"|v3|{fonte_planilha}|{sistema}|{include_blank_sistema}|{len(df_sheet)}"
+    + f"|v4|{fonte_planilha}|{sistema}|{include_blank_sistema}|{len(df_sheet)}"
 )
 
 report = parse_complete_pdf(BytesIO(pdf_bytes), known_associations=set(contacts.keys()))
@@ -151,6 +151,7 @@ if has_dups:
     with st.form("form_conferencia_duplicidades"):
         edited_dups = st.data_editor(
             prepared.duplicidades_conferencia,
+            key=f"dups_editor_{sig_raw}",
             use_container_width=True,
             hide_index=True,
             column_config={
@@ -179,7 +180,6 @@ if has_dups:
                 "Associação",
                 "Linha existente",
                 "Situação atual na planilha",
-                "Prestador",
                 "Data/Hora Serviço",
                 "e-mail (prévia)",
             ],
@@ -239,7 +239,10 @@ with tab1:
         edited_novas = final.novas_entradas
     else:
         edited_novas = st.data_editor(
-            final.novas_entradas, use_container_width=True, hide_index=True
+            final.novas_entradas,
+            key=f"novas_editor_{sig_raw}",
+            use_container_width=True,
+            hide_index=True,
         )
 
 with tab2:
@@ -248,22 +251,28 @@ with tab2:
         edited_saidas = final.saidas
     else:
         edited_saidas = st.data_editor(
-            final.saidas, use_container_width=True, hide_index=True
+            final.saidas,
+            key=f"saidas_editor_{sig_raw}",
+            use_container_width=True,
+            hide_index=True,
         )
 
 with tab3:
     if final.agendados_todos.empty:
-        st.info("Nenhuma placa da planilha marcada como Retirada agendada.")
-        edited_agend_exist = final.agendados_existentes
+        st.info("Nenhuma placa marcada como Retirada agendada.")
     else:
         st.dataframe(final.agendados_todos, use_container_width=True, hide_index=True)
-        if not final.agendados_existentes.empty:
-            st.caption("Linhas existentes que terão o Status atualizado para 'Retirada agendada':")
-            edited_agend_exist = st.data_editor(
-                final.agendados_existentes, use_container_width=True, hide_index=True
-            )
-        else:
-            edited_agend_exist = final.agendados_existentes
+
+    if not final.agendados_existentes.empty:
+        st.caption("Linhas existentes que terão o Status atualizado:")
+        edited_agend_exist = st.data_editor(
+            final.agendados_existentes,
+            key=f"agend_editor_{sig_raw}",
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        edited_agend_exist = final.agendados_existentes
 
 st.divider()
 

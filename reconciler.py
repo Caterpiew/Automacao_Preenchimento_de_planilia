@@ -74,12 +74,13 @@ def prepare_reconciliation(
     include_blank_sistema: bool = False,
 ) -> PreparedReconciliation:
     """
-    Regras v3:
+    Regras consolidadas:
       - Apenas registros com Serviço == 'REBOQUE' são considerados.
       - 'Serviços Em Andamento' segue exatamente as mesmas regras de 'Serviços Agendados'.
       - Uma placa SÓ é considerada duplicada quando:
           (1) Aparece > 1 vez em 'Veículos na Base'; OU
           (2) Está em 'Serviços Agendados' e/ou 'Serviços Em Andamento' E também em 'Veículos na Base'.
+      - A coluna 'Prestador' nunca é exibida.
     """
     alertas_duplicidade: list[str] = []
     alertas_gerais: list[str] = []
@@ -111,6 +112,7 @@ def prepare_reconciliation(
     df["placa_norm"] = df["Placa"].fillna("").astype(str).map(normalize_plate)
     df["assoc_norm"] = df["Associação"].fillna("").astype(str).str.strip().str.upper()
     df["status_norm"] = df["Status"].fillna("").astype(str).str.strip()
+    df["status_lower"] = df["status_norm"].str.lower()
     df["sistema_norm"] = df["Sistema"].fillna("").astype(str).str.strip().str.upper()
 
     sheet_rows_by_plate: dict[str, list[dict]] = defaultdict(list)
@@ -149,7 +151,7 @@ def prepare_reconciliation(
         combined = andam_by_plate.get(placa, []) + agend_by_plate.get(placa, [])
         service_by_plate[placa] = sorted(combined, key=lambda r: _parse_br_datetime(r.data_hora_ref))
 
-    # Identifica EXCLUSIVAMENTE os casos de duplicidade definidos na v3
+    # Identifica EXCLUSIVAMENTE os casos de duplicidade definidos
     duplicate_plates: set[str] = set()
     dup_rows: list[dict] = []
 
@@ -190,8 +192,16 @@ def prepare_reconciliation(
 
         existing_rows = sheet_rows_by_plate.get(placa, [])
         active_existing = [
-            r for r in existing_rows if str(r.get("status_norm", "")).strip() == "Está na base"
+            r for r in existing_rows
+            if str(r.get("status_lower", "")).strip() == "está na base"
+            and str(r.get("sistema_norm", "")).strip() in {"", sistema}
         ]
+        already_scheduled_existing = [
+            r for r in existing_rows
+            if str(r.get("status_lower", "")).strip() == "retirada agendada"
+            and str(r.get("sistema_norm", "")).strip() in {"", sistema}
+        ]
+
         if existing_rows:
             resumo_sheet = "; ".join(
                 f"Linha {int(r['excel_row'])} ({r['Status']})" for r in existing_rows
@@ -206,7 +216,7 @@ def prepare_reconciliation(
                 acao = "Atualizar linha existente"
                 linha_alvo = int(active_existing[0]["excel_row"])
                 default_checked = True
-            elif not existing_rows and overlap_with_service and idx_s == 0:
+            elif not active_existing and not already_scheduled_existing and overlap_with_service and idx_s == 0:
                 acao = "Inserir nova linha"
                 linha_alvo = None
                 default_checked = True
@@ -229,14 +239,18 @@ def prepare_reconciliation(
                     "Ação": acao,
                     "Linha existente": linha_alvo,
                     "Situação atual na planilha": resumo_sheet,
-                    "Prestador": srec.prestador,
                     "Data/Hora Serviço": srec.data_hora_ref,
                     "e-mail (prévia)": known_contacts.get(srec.associacao, ""),
                 }
             )
 
         for idx_b, brec in enumerate(b_list):
-            default_checked = (not existing_rows) and (not overlap_with_service) and (idx_b == 0)
+            default_checked = (
+                (not active_existing)
+                and (not already_scheduled_existing)
+                and (not overlap_with_service)
+                and (idx_b == 0)
+            )
 
             if brec.associacao not in known_contacts:
                 alertas_gerais.append(
@@ -257,7 +271,6 @@ def prepare_reconciliation(
                     "Ação": "Inserir nova linha",
                     "Linha existente": None,
                     "Situação atual na planilha": resumo_sheet,
-                    "Prestador": "",
                     "Data/Hora Serviço": "",
                     "e-mail (prévia)": known_contacts.get(brec.associacao, ""),
                 }
@@ -297,7 +310,7 @@ def prepare_reconciliation(
 
     for _, row in df.iterrows():
         placa = row["placa_norm"]
-        if not placa or row["status_norm"] != "Está na base":
+        if not placa or row["status_lower"] != "está na base":
             continue
 
         belongs_to_sistema = row["sistema_norm"] == sistema
@@ -325,7 +338,7 @@ def prepare_reconciliation(
 
     df_saidas = pd.DataFrame(saidas_rows)
 
-    # REGRA C (mantidos) e REGRA D + Regra 5 (Agendados e/ou Em Andamento em linhas existentes)
+    # REGRA C (mantidos) e REGRA D + Em Andamento em linhas existentes
     agend_exist_sem_dup_rows = []
     blank_sistema_mantidos = []
 
@@ -343,7 +356,7 @@ def prepare_reconciliation(
                     f"Divergência de associação na linha {int(row['excel_row'])} (`{placa}`): "
                     f"planilha=`{row['Associação']}` vs PDF=`{pdf_rec.associacao}`."
                 )
-            if row["status_norm"].lower() in {"retirado da base", "retirada realizada"}:
+            if row["status_lower"] in {"retirado da base", "retirada realizada"}:
                 alertas_gerais.append(
                     f"Possível reentrada na base: placa `{placa}` está como `{row['Status']}` "
                     f"(linha {int(row['excel_row'])}), mas voltou a aparecer em Veículos na Base "
@@ -353,7 +366,8 @@ def prepare_reconciliation(
         if (
             placa not in duplicate_plates
             and placa in service_by_plate
-            and row["status_norm"] == "Está na base"
+            and row["status_lower"] == "está na base"
+            and row["sistema_norm"] in {"", sistema}
         ):
             srec = service_by_plate[placa][0]
             agend_exist_sem_dup_rows.append(
@@ -365,7 +379,6 @@ def prepare_reconciliation(
                     "Associação": row["Associação"],
                     "Data envio base": row["Data envio base"],
                     "Protocolo": srec.protocolo,
-                    "Prestador": srec.prestador,
                     "Data/Hora Serviço": srec.data_hora_ref,
                     "Novo Status": "Retirada agendada",
                 }
@@ -462,7 +475,6 @@ def finalize_reconciliation(
                         "Associação": drow["Associação"],
                         "Data envio base": drow["Data envio base"],
                         "Protocolo": drow["Protocolo"],
-                        "Prestador": drow.get("Prestador", ""),
                         "Data/Hora Serviço": drow.get("Data/Hora Serviço", ""),
                         "Novo Status": status_aplicar,
                     }
@@ -490,7 +502,6 @@ def finalize_reconciliation(
                             "Associação": drow["Associação"],
                             "Data envio base": drow["Data envio base"],
                             "Protocolo": drow["Protocolo"],
-                            "Prestador": drow.get("Prestador", ""),
                             "Data/Hora Serviço": drow.get("Data/Hora Serviço", ""),
                             "Novo Status": status_aplicar,
                         }

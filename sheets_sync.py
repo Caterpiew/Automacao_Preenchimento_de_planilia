@@ -128,7 +128,7 @@ def _excel_col_h_formula(row_idx: int) -> str:
 def _excel_col_i_formula(row_idx: int) -> str:
     return (
         f'=IF(B{row_idx}="", "", '
-        f'IFERROR(VLOOKUP(TRIM(B{row_idx}), {CONTACTS_WORKSHEET}!$A$2:$B$944, 2, FALSE), ""))'
+        f'IFERROR(VLOOKUP(TRIM(B{row_idx}), {CONTACTS_WORKSHEET}!$A$2:$B$2000, 2, FALSE), ""))'
     )
 
 
@@ -165,7 +165,7 @@ def _sheets_col_h_formula(row_idx: int) -> str:
 def _sheets_col_i_formula(row_idx: int) -> str:
     return (
         f'=IF(B{row_idx}=""{FORMULA_SEP} ""{FORMULA_SEP} '
-        f'IFERROR(VLOOKUP(TRIM(B{row_idx}){FORMULA_SEP} {CONTACTS_WORKSHEET}!$A$2:$B$944{FORMULA_SEP} 2{FORMULA_SEP} FALSE){FORMULA_SEP} ""))'
+        f'IFERROR(VLOOKUP(TRIM(B{row_idx}){FORMULA_SEP} {CONTACTS_WORKSHEET}!$A$2:$B$2000{FORMULA_SEP} 2{FORMULA_SEP} FALSE){FORMULA_SEP} ""))'
     )
 
 
