@@ -33,6 +33,8 @@ class ParsedReport:
     base_records: list[BaseRecord]
     scheduled_records: list[ScheduledRecord]
     ignored_non_vehicle_scheduled: int
+    unparsed_blocks: list[str]
+    total_protocol_blocks: int
     total_pages: int
     detected_sistema_hint: str | None
 
@@ -69,16 +71,19 @@ def _strip_browser_chrome(text: str) -> list[str]:
         s = re.sub(r"[\ue000-\uf8ff]", "", line).strip()
         if not s:
             continue
-        # Remove cabeçalho/rodapé padrão de impressão do navegador
-        if re.match(r"^\d{2}/\d{2}/\d{4},\s*\d{2}:\d{2}\s+.*monitoramento.*$", s, re.I):
+        # Remove cabeçalho/rodapé padrão de impressão (Chrome e Edge)
+        if re.match(r"^\d{2}/\d{2}/\d{4},?\s*\d{2}:\d{2}\s+.*monitoramento.*$", s, re.I):
             continue
-        if re.match(r"^https?://[^\s]+/monitoramento\s+\d+/\d+$", s, re.I):
+        if re.match(r"^https?://[^\s]+/monitoramento(?:\s+\d+/\d+)?$", s, re.I):
+            continue
+        if re.match(r"^\d+/\d+$", s):
             continue
         cleaned.append(s)
     return cleaned
 
 
 def _extract_tomador(block: str) -> str:
+    """Extrai Nome Tomador mesmo quando 'Usuário vinculado' quebra no meio entre páginas."""
     m_tom = re.search(
         r"Nome Tomador\s*(.*?)\s*Nome Prestador",
         block,
@@ -102,7 +107,30 @@ def _extract_prestador(block: str) -> str:
     )
     if not m_prest:
         return ""
-    return re.sub(r"\s+", " ", m_prest.group(1)).strip()
+    prest = re.sub(r"Telefone Prestador", "", m_prest.group(1), flags=re.I)
+    return re.sub(r"\s+", " ", prest).strip()
+
+
+def _extract_placa(block: str) -> str | None:
+    """Extrai placa após 'Placa:', com fallback robusto contra quebras de coluna/página."""
+    m_placa = re.search(
+        r"Placa:\s*([A-Za-z0-9\- ]+?)(?:\n|Abertura do Serviço|Agendado para|Na base desde:|$)",
+        block,
+    )
+    if m_placa:
+        cand = normalize_plate(m_placa.group(1))
+        if 6 <= len(cand) <= 8:
+            return cand
+
+    # Fallback: busca padrão brasileiro (ABC1234 ou ABC1D23) logo após "Placa:"
+    m_pos = re.search(r"Placa:", block)
+    if m_pos:
+        tail = block[m_pos.end() : m_pos.end() + 120]
+        m_br = re.search(r"\b([A-Z]{3}\-?[0-9][A-Z0-9][0-9]{2})\b", tail, re.I)
+        if m_br:
+            return normalize_plate(m_br.group(1))
+
+    return None
 
 
 def parse_complete_pdf(
@@ -125,6 +153,7 @@ def parse_complete_pdf(
     base_records: list[BaseRecord] = []
     scheduled_records: list[ScheduledRecord] = []
     ignored_non_vehicle = 0
+    unparsed_blocks: list[str] = []
 
     for i, match in enumerate(matches):
         end = matches[i + 1].start() if i + 1 < len(matches) else len(full_text)
@@ -134,20 +163,17 @@ def parse_complete_pdf(
         block = re.split(r"\n(?:Veículos na Base|Serviços Agendados)\b", block, maxsplit=1)[0]
 
         m_proto = re.search(r"\b([A-Z]\d{2}-\d+)\b", block)
-        protocolo = m_proto.group(1) if m_proto else "SEM-PROTOCOLO"
+        protocolo = m_proto.group(1) if m_proto else f"BLOCO-{i+1}"
 
-        m_placa = re.search(
-            r"Placa:\s*([A-Za-z0-9\- ]+?)(?:\n|Abertura do Serviço|Agendado para|Na base desde:|$)",
-            block,
-        )
+        placa = _extract_placa(block)
         tomador_raw = _extract_tomador(block)
         associacao = normalize_association(tomador_raw, known_associations)
 
         # Classificação automática pela assinatura estrutural do bloco
         if "Na base desde:" in block:
-            if not m_placa:
+            if not placa:
+                unparsed_blocks.append(f"{protocolo} (Veículos na Base sem placa identificada)")
                 continue
-            placa = normalize_plate(m_placa.group(1))
             m_date = re.search(r"Na base desde:\s*(\d{2}/\d{2}/\d{4})", block) or re.search(
                 r"(\d{2}/\d{2}/\d{4}),\s*\d{2}:\d{2}:\d{2}", block
             )
@@ -163,11 +189,13 @@ def parse_complete_pdf(
             )
 
         elif "Agendado para" in block:
-            # Ignora serviços não-veiculares (ex.: assistência residencial sem placa)
-            if not m_placa:
+            # Ignora serviços não-veiculares (ex.: assistência residencial sem campo Placa:)
+            if "Placa:" not in block and not placa:
                 ignored_non_vehicle += 1
                 continue
-            placa = normalize_plate(m_placa.group(1))
+            if not placa:
+                unparsed_blocks.append(f"{protocolo} (Serviços Agendados sem placa identificada)")
+                continue
             m_ag = re.search(
                 r"Agendado para[\s\n]*(\d{2}/\d{2}/\d{4}),?\s*(\d{2}:\d{2})",
                 block,
@@ -183,11 +211,17 @@ def parse_complete_pdf(
                     agendado_para=agendado_para,
                 )
             )
+        else:
+            unparsed_blocks.append(
+                f"{protocolo} (seção não identificada — nem 'Na base desde:' nem 'Agendado para')"
+            )
 
     return ParsedReport(
         base_records=base_records,
         scheduled_records=scheduled_records,
         ignored_non_vehicle_scheduled=ignored_non_vehicle,
+        unparsed_blocks=unparsed_blocks,
+        total_protocol_blocks=len(matches),
         total_pages=len(reader.pages),
         detected_sistema_hint=detected_hint,
     )

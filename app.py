@@ -1,20 +1,25 @@
 from datetime import datetime
+import hashlib
+from io import BytesIO
 
+import pandas as pd
 import streamlit as st
 
 from pdf_parser import parse_complete_pdf
-from reconciler import reconcile
+from reconciler import finalize_reconciliation, prepare_reconciliation
 from sheets_sync import (
     apply_changes_to_sheets,
-    export_preview_excel,
+    build_updated_local_excel,
+    export_summary_excel,
     load_local_excel_data,
     load_sheet_data,
 )
 
-st.set_page_config(page_title="Conciliador de Base", layout="wide")
+st.set_page_config(page_title="Conciliador de Base (v2)", layout="wide")
 st.title("Conciliador de Veículos na Base & Agendamentos")
 st.caption(
-    "Envie o PDF completo do monitoramento (com Serviços Agendados + Veículos na Base expandidos)."
+    "Envie o PDF completo do monitoramento (Serviços Agendados + Veículos na Base), "
+    "faça a conferência de duplicidades e confirme (OK) para gerar a planilha atualizada."
 )
 
 with st.sidebar:
@@ -35,14 +40,16 @@ with st.sidebar:
         options=["", "Sem ctt"],
         format_func=lambda x: "(em branco)" if x == "" else x,
     )
-    create_backup = st.checkbox("Criar aba de backup antes de gravar", value=True)
+    create_backup = st.checkbox("Criar aba de backup antes de gravar (Google Sheets)", value=True)
     if st.button("Recarregar dados do Google Sheets"):
         st.cache_data.clear()
+        st.session_state.pop("confirmed_signature", None)
+        st.session_state.pop("confirmed_dups", None)
 
 uploaded_xlsx = None
 if fonte_planilha == "Arquivo Excel Local (Modo Teste)":
     uploaded_xlsx = st.file_uploader(
-        "Planilha local (.xlsx) para simulação", type=["xlsx"], accept_multiple_files=False
+        "Planilha local (.xlsx)", type=["xlsx"], accept_multiple_files=False
     )
 
 uploaded_pdf = st.file_uploader(
@@ -55,140 +62,276 @@ def _cached_load_sheet():
     return load_sheet_data()
 
 
-if uploaded_pdf:
-    try:
-        if fonte_planilha == "Google Sheets (Online)":
-            df_sheet, contacts, last_data_row = _cached_load_sheet()
-        else:
-            if not uploaded_xlsx:
-                st.info("Envie também o arquivo .xlsx local para executar a simulação.")
-                st.stop()
-            df_sheet, contacts, last_data_row = load_local_excel_data(uploaded_xlsx)
-    except Exception as e:
-        st.error(f"Erro ao carregar a planilha: {e}")
-        st.stop()
+if not uploaded_pdf:
+    st.stop()
 
-    report = parse_complete_pdf(uploaded_pdf, known_associations=set(contacts.keys()))
+pdf_bytes = uploaded_pdf.getvalue()
+xlsx_bytes = uploaded_xlsx.getvalue() if uploaded_xlsx else b""
 
-    if report.detected_sistema_hint and report.detected_sistema_hint != sistema:
-        st.warning(
-            f"O PDF parece ser do portal **{report.detected_sistema_hint}**, "
-            f"mas o sistema selecionado na barra lateral é **{sistema}**."
+try:
+    if fonte_planilha == "Google Sheets (Online)":
+        df_sheet, contacts, last_data_row = _cached_load_sheet()
+    else:
+        if not uploaded_xlsx:
+            st.info("Envie também o arquivo .xlsx local para executar a conciliação.")
+            st.stop()
+        df_sheet, contacts, last_data_row = load_local_excel_data(xlsx_bytes)
+except Exception as e:
+    st.error(f"Erro ao carregar a planilha: {e}")
+    st.stop()
+
+# Assinatura única da execução atual para resetar o OK se o usuário trocar arquivo ou configuração
+sig_raw = (
+    hashlib.md5(pdf_bytes).hexdigest()
+    + hashlib.md5(xlsx_bytes).hexdigest()
+    + f"|{fonte_planilha}|{sistema}|{include_blank_sistema}|{len(df_sheet)}"
+)
+
+report = parse_complete_pdf(BytesIO(pdf_bytes), known_associations=set(contacts.keys()))
+
+if report.detected_sistema_hint and report.detected_sistema_hint != sistema:
+    st.warning(
+        f"O PDF parece ser do portal **{report.detected_sistema_hint}**, "
+        f"mas o sistema selecionado na barra lateral é **{sistema}**."
+    )
+
+prepared = prepare_reconciliation(
+    df_sheet=df_sheet,
+    report=report,
+    sistema=sistema,
+    known_contacts=contacts,
+    include_blank_sistema=include_blank_sistema,
+)
+
+# Painel de Auditoria da Leitura
+c1, c2, c3, c4, c5, c6 = st.columns(6)
+c1.metric("Linhas lidas da planilha", prepared.stats["planilha_linhas"])
+c2.metric("Blocos lidos no PDF", prepared.stats["pdf_blocos_total"])
+c3.metric("Base no PDF (únicas)", prepared.stats["pdf_base_unicas"])
+c4.metric("Agendados (veiculares)", prepared.stats["pdf_agendados_veiculares"])
+c5.metric("Placas c/ duplicidade", prepared.stats["placas_com_duplicidade"])
+c6.metric("Retirados da base", prepared.stats["saidas"])
+
+if prepared.alertas_gerais:
+    with st.expander(f"Alertas gerais e auditoria ({len(prepared.alertas_gerais)})", expanded=False):
+        for alerta in prepared.alertas_gerais:
+            st.info(alerta)
+
+st.divider()
+
+# ==============================================================================
+# PASSO 1 — CONFERÊNCIA OBRIGATÓRIA DE DUPLICIDADES
+# ==============================================================================
+st.subheader("Passo 1 — Conferência de Duplicidades")
+
+has_dups = not prepared.duplicidades_conferencia.empty
+
+if has_dups:
+    st.warning(
+        f"**Atenção: {prepared.stats['placas_com_duplicidade']} placa(s) com duplicidade detectada(s)** "
+        f"({prepared.stats['ocorrencias_duplicadas']} ocorrências no PDF). "
+        "Revise cada ocorrência abaixo, marque quais devem entrar na planilha e clique em **OK** para gerar o resultado. "
+        "Se você marcar duas ou mais caixas da mesma placa, **todas** as marcadas serão registradas."
+    )
+
+    with st.expander(
+        f"Detalhes dos alertas de duplicidade ({len(prepared.alertas_duplicidade)})",
+        expanded=True,
+    ):
+        for msg in prepared.alertas_duplicidade:
+            st.warning(msg)
+
+    with st.form("form_conferencia_duplicidades"):
+        edited_dups = st.data_editor(
+            prepared.duplicidades_conferencia,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Incluir na planilha": st.column_config.CheckboxColumn(
+                    "Incluir na planilha",
+                    help="Marque para incluir/aplicar esta ocorrência. Marcar 2+ caixas da mesma placa registra todas.",
+                    default=False,
+                ),
+                "Status a aplicar": st.column_config.SelectboxColumn(
+                    "Status a aplicar",
+                    options=["Está na base", "Retirada agendada", "Retirado da base"],
+                    required=True,
+                ),
+                "Ação": st.column_config.SelectboxColumn(
+                    "Ação",
+                    options=["Inserir nova linha", "Atualizar linha existente"],
+                    required=True,
+                ),
+            },
+            disabled=[
+                "Tipo de duplicidade",
+                "Seção PDF",
+                "Protocolo",
+                "Placa",
+                "Associação",
+                "Linha existente",
+                "Situação atual na planilha",
+                "Prestador",
+                "Agendado para",
+                "e-mail (prévia)",
+            ],
         )
 
-    result = reconcile(
-        df_sheet=df_sheet,
-        report=report,
-        sistema=sistema,
-        known_contacts=contacts,
-        include_blank_sistema=include_blank_sistema,
+        # Mostra contagem rápida ao clicar OK
+        ok_clicked = st.form_submit_button(
+            "OK — Confirmar conferência de duplicidades e gerar planilha",
+            type="primary",
+        )
+        if ok_clicked:
+            st.session_state["confirmed_signature"] = sig_raw
+            st.session_state["confirmed_dups"] = edited_dups.copy()
+else:
+    st.success("Nenhuma duplicidade de placa detectada (nem na mesma aba, nem entre Agendados e Base).")
+    if st.button("OK — Gerar planilha atualizada", type="primary"):
+        st.session_state["confirmed_signature"] = sig_raw
+        st.session_state["confirmed_dups"] = pd.DataFrame()
+
+# Bloqueia o Passo 2 até o usuário dar "OK" na conferência atual
+if st.session_state.get("confirmed_signature") != sig_raw:
+    st.info(
+        "Clique no botão **OK** acima após revisar as duplicidades para liberar a planilha gerada e as opções de exportação/gravação."
     )
+    st.stop()
 
-    # Métricas principais
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Base no PDF (únicas)", result.stats["pdf_base_unicas"])
-    c2.metric("Agendados no PDF", result.stats["pdf_agendados_veiculares"])
-    c3.metric("Novas entradas", result.stats["novas_entradas"])
-    c4.metric("Retirados da base", result.stats["saidas"])
-    c5.metric("Retiradas agendadas", result.stats["agendados_planilha"])
+# ==============================================================================
+# PASSO 2 — PLANILHA GERADA APÓS O OK DO USUÁRIO
+# ==============================================================================
+confirmed_dups_df = st.session_state.get("confirmed_dups", pd.DataFrame())
+final = finalize_reconciliation(
+    prepared=prepared,
+    confirmed_dups=confirmed_dups_df,
+    sistema=sistema,
+)
 
-    if result.alertas:
-        with st.expander(f"Alertas e conferências ({len(result.alertas)})", expanded=True):
-            for alerta in result.alertas:
-                st.warning(alerta)
+st.divider()
+st.subheader("Passo 2 — Resultado Consolidado (Pós-Conferência)")
 
-    tab1, tab2, tab3 = st.tabs(
-        [
-            f"Novas Entradas ({len(result.novas_entradas)})",
-            f"Retirados da Base ({len(result.saidas)})",
-            f"Retiradas Agendadas ({len(result.agendados_todos)})",
-        ]
+m1, m2, m3 = st.columns(3)
+m1.metric("Novas linhas a inserir", len(final.novas_entradas))
+m2.metric("Linhas a marcar como 'Retirado da base'", len(final.saidas))
+m3.metric("Veículos com 'Retirada agendada'", len(final.agendados_todos))
+
+tab1, tab2, tab3 = st.tabs(
+    [
+        f"Novas Entradas ({len(final.novas_entradas)})",
+        f"Retirados da Base ({len(final.saidas)})",
+        f"Retiradas Agendadas ({len(final.agendados_todos)})",
+    ]
+)
+
+with tab1:
+    if final.novas_entradas.empty:
+        st.info("Nenhuma placa nova a inserir.")
+        edited_novas = final.novas_entradas
+    else:
+        edited_novas = st.data_editor(
+            final.novas_entradas, use_container_width=True, hide_index=True
+        )
+
+with tab2:
+    if final.saidas.empty:
+        st.info("Nenhuma saída detectada.")
+        edited_saidas = final.saidas
+    else:
+        edited_saidas = st.data_editor(
+            final.saidas, use_container_width=True, hide_index=True
+        )
+
+with tab3:
+    if final.agendados_todos.empty:
+        st.info("Nenhuma placa da planilha marcada como Retirada agendada.")
+        edited_agend_exist = final.agendados_existentes
+    else:
+        st.dataframe(final.agendados_todos, use_container_width=True, hide_index=True)
+        if not final.agendados_existentes.empty:
+            st.caption("Linhas existentes que terão o Status atualizado para 'Retirada agendada':")
+            edited_agend_exist = st.data_editor(
+                final.agendados_existentes, use_container_width=True, hide_index=True
+            )
+        else:
+            edited_agend_exist = final.agendados_existentes
+
+st.divider()
+
+timestamp = datetime.now().strftime("%Y%m%d_%H%M")
+summary_bytes = export_summary_excel(
+    df_novas=edited_novas,
+    df_saidas=edited_saidas,
+    df_agend_todos=final.agendados_todos,
+    df_dups=final.duplicidades_decididas,
+    alertas=final.alertas_todos,
+)
+
+if fonte_planilha == "Arquivo Excel Local (Modo Teste)":
+    full_xlsx_bytes = build_updated_local_excel(
+        original_xlsx_bytes=xlsx_bytes,
+        df_novas=edited_novas,
+        df_saidas=edited_saidas,
+        df_agend_exist=edited_agend_exist,
+        last_data_row=last_data_row,
+        situacao_default_else=situacao_padrao,
     )
-
-    with tab1:
-        if result.novas_entradas.empty:
-            st.info("Nenhuma placa nova encontrada.")
-            edited_novas = result.novas_entradas
-        else:
-            edited_novas = st.data_editor(
-                result.novas_entradas, use_container_width=True, hide_index=True
-            )
-
-    with tab2:
-        if result.saidas.empty:
-            st.info("Nenhuma saída detectada.")
-            edited_saidas = result.saidas
-        else:
-            edited_saidas = st.data_editor(
-                result.saidas, use_container_width=True, hide_index=True
-            )
-
-    with tab3:
-        if result.agendados_todos.empty:
-            st.info("Nenhuma placa da planilha encontrada nos serviços agendados.")
-            edited_agend_exist = result.agendados_existentes
-        else:
-            st.caption(
-                "Placas marcadas como 'Nova entrada' já entram com Status = 'Retirada agendada' na Aba 1."
-            )
-            st.dataframe(result.agendados_todos, use_container_width=True, hide_index=True)
-            if not result.agendados_existentes.empty:
-                st.subheader("Linhas existentes a atualizar para 'Retirada agendada'")
-                edited_agend_exist = st.data_editor(
-                    result.agendados_existentes, use_container_width=True, hide_index=True
-                )
-            else:
-                edited_agend_exist = result.agendados_existentes
-
-    st.divider()
-
-    # Download da prévia em Excel antes de aplicar
-    preview_bytes = export_preview_excel(edited_novas, edited_saidas, result.agendados_todos)
-    col_dl, col_apply = st.columns([1, 2])
-    with col_dl:
+    col_a, col_b = st.columns(2)
+    with col_a:
         st.download_button(
-            label="Baixar prévia (.xlsx)",
-            data=preview_bytes,
-            file_name=f"previa_conciliacao_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
+            label="Baixar Planilha Completa Atualizada (.xlsx)",
+            data=full_xlsx_bytes,
+            file_name=f"PlanilhaAtualizada_{timestamp}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+        )
+    with col_b:
+        st.download_button(
+            label="Baixar Resumo da Conciliação e Duplicidades (.xlsx)",
+            data=summary_bytes,
+            file_name=f"Resumo_Conciliacao_{timestamp}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-
-    if fonte_planilha == "Google Sheets (Online)":
-        allow_write = True
-        if result.anomaly_triggered:
-            st.error(result.anomaly_reason)
-            allow_write = st.checkbox(
-                "Revisei os dados e confirmo que desejo aplicar mesmo assim."
-            )
-
-        with col_apply:
-            if st.button(
-                "Aplicar alterações no Google Sheets",
-                type="primary",
-                disabled=not allow_write,
-            ):
-                with st.spinner("Gravando alterações no Google Sheets..."):
-                    summary = apply_changes_to_sheets(
-                        df_novas=edited_novas,
-                        df_saidas=edited_saidas,
-                        df_agend_exist=edited_agend_exist,
-                        last_data_row=last_data_row,
-                        create_backup=create_backup,
-                        situacao_default_else=situacao_padrao,
-                    )
-                st.cache_data.clear()
-                st.success(
-                    f"Concluído! Novas: {summary['novas']} | "
-                    f"Retiradas: {summary['saidas']} | "
-                    f"Agendadas (linhas existentes): {summary['agendados_existentes']}"
-                    + (
-                        f" | Backup criado: `{summary['backup_tab']}`"
-                        if summary["backup_tab"]
-                        else ""
-                    )
-                )
-    else:
-        st.info(
-            "Modo Teste (Excel Local) ativo: nenhuma alteração é enviada ao Google Sheets. "
-            "Use o botão 'Baixar prévia (.xlsx)' para conferir o resultado."
+else:
+    allow_write = True
+    if prepared.anomaly_triggered:
+        st.error(prepared.anomaly_reason)
+        allow_write = st.checkbox(
+            "Revisei os dados e confirmo que desejo aplicar mesmo assim."
         )
+
+    col_a, col_b = st.columns(2)
+    with col_a:
+        st.download_button(
+            label="Baixar Resumo da Conciliação e Duplicidades (.xlsx)",
+            data=summary_bytes,
+            file_name=f"Resumo_Conciliacao_{timestamp}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    with col_b:
+        if st.button(
+            "Aplicar alterações no Google Sheets",
+            type="primary",
+            disabled=not allow_write,
+        ):
+            with st.spinner("Gravando alterações no Google Sheets..."):
+                summary = apply_changes_to_sheets(
+                    df_novas=edited_novas,
+                    df_saidas=edited_saidas,
+                    df_agend_exist=edited_agend_exist,
+                    last_data_row=last_data_row,
+                    create_backup=create_backup,
+                    situacao_default_else=situacao_padrao,
+                )
+            st.cache_data.clear()
+            st.session_state.pop("confirmed_signature", None)
+            st.success(
+                f"Concluído! Novas: {summary['novas']} | "
+                f"Retiradas: {summary['saidas']} | "
+                f"Agendadas (linhas existentes): {summary['agendados_existentes']}"
+                + (
+                    f" | Backup criado: `{summary['backup_tab']}`"
+                    if summary["backup_tab"]
+                    else ""
+                )
+            )

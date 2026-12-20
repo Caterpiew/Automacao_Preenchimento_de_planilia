@@ -1,11 +1,11 @@
-# v1
+# v2
 
-Primeiro protótipo do conciliador de base em Python, focado em extrair dados iniciais do PDF e comparar com a planilha.
+Aplicação local em Python e Streamlit que lê o PDF do portal de monitoramento e compara os veículos com a planilha do Google Sheets.
 
 ## O que faz
-- Leitura básica de placas e nomes de associação do relatório.
-- Conferência manual inicial contra a base antes da separação por seções da v2.
-- Geração de saída simples para revisão.
+- Extrai placas, associações e datas do PDF.
+- Identifica entradas novas e saídas comparando com a aba principal.
+- Mantém as fórmulas existentes e permite baixar o resumo em Excel.
 
 ## Como rodar
 ```bash
