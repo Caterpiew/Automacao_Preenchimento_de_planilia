@@ -792,7 +792,7 @@ def apply_changes_to_sheets(
             ws.add_rows(end_row - ws.row_count + 10)
 
         # Grava fórmulas explícitas em C, G, H e I para cada nova linha (evita copiar valores fixos
-        # manuais da última linha existente, como LOCAGORA, caso ela não possua fórmula em G)
+        # manuais da última linha existente caso ela não possua fórmula em G)
         new_rows_values = []
         for offset, row in novas_selected.iterrows():
             r_idx = start_row + offset
