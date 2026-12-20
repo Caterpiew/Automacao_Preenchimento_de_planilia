@@ -3,6 +3,7 @@ from __future__ import annotations
 from copy import copy
 from datetime import datetime
 from io import BytesIO
+import math
 
 import gspread
 import openpyxl
@@ -26,8 +27,8 @@ def _open_spreadsheet() -> gspread.Spreadsheet:
     return gc.open_by_key(SPREADSHEET_ID)
 
 
-def load_sheet_data() -> tuple[pd.DataFrame, dict[str, str], int]:
-    """Lê a aba principal e Contatos_Associacoes do Google Sheets."""
+def load_sheet_data() -> tuple[pd.DataFrame, dict[str, str], int, list[list[str]]]:
+    """Lê a aba principal e todas as linhas brutas de Contatos_Associacoes do Google Sheets."""
     sh = _open_spreadsheet()
     ws_main = sh.worksheet(MAIN_WORKSHEET)
     ws_contacts = sh.worksheet(CONTACTS_WORKSHEET)
@@ -46,7 +47,7 @@ def load_sheet_data() -> tuple[pd.DataFrame, dict[str, str], int]:
             "Placa", "Associação", "Situação", "Status", "Sistema",
             "Data envio base", "Fazer contato", "Mandar e-mail?", "e-mail",
         ]
-        return pd.DataFrame(columns=headers + ["excel_row"]), contacts, 1
+        return pd.DataFrame(columns=headers + ["excel_row"]), contacts, 1, contact_values
 
     headers = main_values[0][:9]
     records = []
@@ -61,22 +62,29 @@ def load_sheet_data() -> tuple[pd.DataFrame, dict[str, str], int]:
             last_data_row = idx
 
     df = pd.DataFrame(records) if records else pd.DataFrame(columns=headers + ["excel_row"])
-    return df, contacts, last_data_row
+    return df, contacts, last_data_row, contact_values
 
 
-def load_local_excel_data(xlsx_bytes: bytes) -> tuple[pd.DataFrame, dict[str, str], int]:
+def load_local_excel_data(xlsx_bytes: bytes) -> tuple[pd.DataFrame, dict[str, str], int, list[list[str]]]:
     """Modo offline/teste: lê a planilha a partir dos bytes de um arquivo .xlsx local."""
     wb = openpyxl.load_workbook(BytesIO(xlsx_bytes), data_only=True)
     ws_main = wb[MAIN_WORKSHEET] if MAIN_WORKSHEET in wb.sheetnames else wb.active
     contacts: dict[str, str] = {}
+    contact_values: list[list[str]] = []
 
     if CONTACTS_WORKSHEET in wb.sheetnames:
         ws_contacts = wb[CONTACTS_WORKSHEET]
-        for r in range(2, ws_contacts.max_row + 1):
-            a = ws_contacts.cell(r, 1).value
-            b = ws_contacts.cell(r, 2).value
-            if a and str(a).strip():
-                contacts[str(a).strip().upper()] = str(b).strip() if b else ""
+        for r in range(1, ws_contacts.max_row + 1):
+            row_vals = [
+                str(ws_contacts.cell(r, c).value).strip()
+                if ws_contacts.cell(r, c).value is not None
+                else ""
+                for c in range(1, max(2, ws_contacts.max_column) + 1)
+            ]
+            if any(row_vals):
+                contact_values.append(row_vals)
+                if r >= 2 and row_vals[0]:
+                    contacts[row_vals[0].upper()] = row_vals[1] if len(row_vals) > 1 else ""
 
     headers = [str(ws_main.cell(1, c).value or f"Col{c}") for c in range(1, 10)]
     records = []
@@ -99,7 +107,7 @@ def load_local_excel_data(xlsx_bytes: bytes) -> tuple[pd.DataFrame, dict[str, st
             last_data_row = r
 
     df = pd.DataFrame(records) if records else pd.DataFrame(columns=headers + ["excel_row"])
-    return df, contacts, last_data_row
+    return df, contacts, last_data_row, contact_values
 
 
 def _excel_col_c_formula(row_idx: int, default_else: str = "") -> str:
@@ -192,6 +200,117 @@ def _parse_date_or_str(date_str: str):
         return str(date_str).strip()
 
 
+def _estimate_situacao_display_text(cell_val, assoc_val) -> str:
+    """Resolve o texto visível da coluna Situação (C) para dimensionar a altura da linha."""
+    if cell_val is None:
+        return ""
+    s = str(cell_val).strip()
+    if not s.startswith("="):
+        return s
+
+    assoc_clean = str(assoc_val or "").strip().upper()
+    if assoc_clean in AUTO_RETIRADA_ASSOCIATIONS:
+        return "Associação responsável pela retirada"
+
+    # Extrai o texto do ramo falso da fórmula =IF(OR(...), "Associação responsável...", "TEXTO_AQUI")
+    literals = re.findall(r'"([^"]*)"', s)
+    if literals:
+        return literals[-1]
+    return s
+
+
+import re
+
+
+def _apply_situacao_wrap_and_height(ws, max_row: int) -> None:
+    """Ativa quebra de texto na coluna C (Situação) e ajusta a altura da linha ao conteúdo."""
+    col_width = ws.column_dimensions["C"].width or 36.0
+    chars_per_line = max(int(col_width) - 3, 20)
+
+    for r in range(1, max_row + 1):
+        cell_c = ws.cell(r, 3)
+        base_align = copy(cell_c.alignment) if cell_c.has_style else Alignment()
+        base_align.wrap_text = True
+        if not base_align.vertical:
+            base_align.vertical = "center"
+        cell_c.alignment = base_align
+
+        if r == 1:
+            continue
+
+        visible_text = _estimate_situacao_display_text(cell_c.value, ws.cell(r, 2).value)
+        if not visible_text:
+            continue
+
+        # Calcula número de linhas considerando quebras explícitas e largura da coluna C
+        total_lines = 0
+        for paragraph in visible_text.splitlines() or [visible_text]:
+            total_lines += max(1, math.ceil(len(paragraph) / chars_per_line))
+
+        needed_height = max(22.5, total_lines * 15.5 + 6.0)
+        current_height = ws.row_dimensions[r].height or 0.0
+        if needed_height > current_height:
+            ws.row_dimensions[r].height = needed_height
+
+
+def _sync_contacts_worksheet(wb: openpyxl.Workbook, contact_values: list[list[str]]) -> None:
+    """Atualiza a aba Contatos_Associacoes do workbook com os contatos mais recentes do Google Sheets."""
+    if not contact_values:
+        return
+
+    if CONTACTS_WORKSHEET in wb.sheetnames:
+        ws_c = wb[CONTACTS_WORKSHEET]
+        template_c1 = copy(ws_c.cell(2, 1)) if ws_c.max_row >= 2 else None
+        template_c2 = copy(ws_c.cell(2, 2)) if ws_c.max_row >= 2 else None
+        old_max = ws_c.max_row
+        for r in range(2, old_max + 1):
+            for c in range(1, max(2, ws_c.max_column) + 1):
+                ws_c.cell(r, c).value = None
+    else:
+        ws_c = wb.create_sheet(title=CONTACTS_WORKSHEET)
+        template_c1 = None
+        template_c2 = None
+
+    for r_idx, row in enumerate(contact_values, start=1):
+        for c_idx, val in enumerate(row, start=1):
+            dst = ws_c.cell(r_idx, c_idx)
+            dst.value = val
+            if r_idx >= 2:
+                src_tpl = template_c1 if c_idx == 1 else template_c2
+                if src_tpl is not None and src_tpl.has_style:
+                    dst.font = copy(src_tpl.font)
+                    dst.fill = copy(src_tpl.fill)
+                    dst.border = copy(src_tpl.border)
+                    dst.alignment = copy(src_tpl.alignment)
+                    dst.number_format = src_tpl.number_format
+                elif c_idx == 2:
+                    dst.alignment = Alignment(wrap_text=True, vertical="center")
+        if r_idx >= 2 and len(row) > 1 and row[1]:
+            lines = max(1, len(str(row[1]).splitlines()))
+            ws_c.row_dimensions[r_idx].height = max(20.0, lines * 15.0 + 4.0)
+
+
+def _normalize_existing_formulas_for_excel(ws, max_row: int) -> None:
+    """Preserva todas as fórmulas existentes e corrige fórmulas __xludf.DUMMYFUNCTION do Sheets."""
+    for r in range(2, max_row + 1):
+        if ws.cell(r, 1).value is None or str(ws.cell(r, 1).value).strip() == "":
+            continue
+
+        # Coluna G: substitui apenas o wrapper __xludf.DUMMYFUNCTION mantendo a lógica original
+        g_val = str(ws.cell(r, 7).value or "")
+        if "__xludf" in g_val or "DUMMYFUNCTION" in g_val:
+            ws.cell(r, 7).value = _excel_col_g_formula(r)
+
+        # Coluna I: garante que o VLOOKUP alcance até a linha 2000 caso novas associações sejam adicionadas
+        i_val = str(ws.cell(r, 9).value or "")
+        if i_val.startswith("=") and CONTACTS_WORKSHEET in i_val:
+            ws.cell(r, 9).value = re.sub(
+                r"\$A\$\d+:\$B\$\d+|\$A\$\d+:\$B\d+",
+                "$A$2:$B$2000",
+                i_val,
+            )
+
+
 def build_updated_local_excel(
     original_xlsx_bytes: bytes,
     df_novas: pd.DataFrame,
@@ -199,25 +318,34 @@ def build_updated_local_excel(
     df_agend_exist: pd.DataFrame,
     last_data_row: int,
     situacao_default_else: str = "",
+    updated_contact_values: list[list[str]] | None = None,
 ) -> bytes:
-    """Gera o arquivo .xlsx completo atualizado preservando estrutura, tabela e fórmulas."""
+    """
+    Gera o arquivo .xlsx completo atualizado preservando todas as fórmulas pré-existentes,
+    sincronizando a aba Contatos_Associacoes (se fornecida) e aplicando quebra de texto
+    com altura dinâmica na coluna Situação (C).
+    """
     wb = openpyxl.load_workbook(BytesIO(original_xlsx_bytes))
     ws = wb[MAIN_WORKSHEET] if MAIN_WORKSHEET in wb.sheetnames else wb.active
 
-    for r in range(2, last_data_row + 1):
-        if ws.cell(r, 1).value is not None and str(ws.cell(r, 1).value).strip() != "":
-            g_val = str(ws.cell(r, 7).value or "")
-            if "__xludf" in g_val or "DUMMYFUNCTION" in g_val:
-                ws.cell(r, 7).value = _excel_col_g_formula(r)
+    # Sincroniza contatos atualizados (ex.: novos e-mails ou novas associações do Google Sheets)
+    if updated_contact_values:
+        _sync_contacts_worksheet(wb, updated_contact_values)
 
+    # Preserva e normaliza fórmulas existentes (sem sobrescrever anotações manuais)
+    _normalize_existing_formulas_for_excel(ws, last_data_row)
+
+    # 1. Aplica saídas (apenas coluna D)
     if not df_saidas.empty:
         for _, row in df_saidas[df_saidas["Aplicar"] == True].iterrows():
             ws.cell(int(row["Linha"]), 4).value = "Retirado da base"
 
+    # 2. Aplica agendamentos em linhas existentes (apenas coluna D)
     if not df_agend_exist.empty:
         for _, row in df_agend_exist[df_agend_exist["Aplicar"] == True].iterrows():
             ws.cell(int(row["Linha"]), 4).value = row["Novo Status"]
 
+    # 3. Insere novas entradas aprovadas
     cur_row = last_data_row + 1
     if not df_novas.empty:
         selected_novas = df_novas[df_novas["Aplicar"] == True]
@@ -239,11 +367,107 @@ def build_updated_local_excel(
             cur_row += 1
 
     final_row = max(last_data_row, cur_row - 1)
+
+    # Aplica quebra de texto e altura automática na coluna Situação (C) em toda a tabela
+    _apply_situacao_wrap_and_height(ws, final_row)
+
     if "PlanilhaAtualizada" in ws.tables and final_row >= 2:
         tbl = ws.tables["PlanilhaAtualizada"]
         tbl.ref = f"A1:I{final_row}"
         if tbl.autoFilter is not None:
             tbl.autoFilter.ref = f"A1:I{final_row}"
+
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def export_updated_sheets_as_xlsx() -> bytes:
+    """
+    Baixa a planilha completa diretamente do Google Sheets (já com as fórmulas e a aba
+    Contatos_Associacoes atualizadas) e aplica quebra de texto + altura automática na coluna Situação.
+    """
+    sh = _open_spreadsheet()
+    ws_main_gs = sh.worksheet(MAIN_WORKSHEET)
+    ws_contacts_gs = sh.worksheet(CONTACTS_WORKSHEET)
+
+    main_formulas = ws_main_gs.get_all_values(value_render_option="FORMULA")
+    main_display = ws_main_gs.get_all_values(value_render_option="FORMATTED_VALUE")
+    contact_values = ws_contacts_gs.get_all_values(value_render_option="FORMATTED_VALUE")
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = MAIN_WORKSHEET
+
+    header_fill = PatternFill("solid", fgColor="0B6E75")
+    header_font = Font(bold=True, color="FFFFFF")
+    thin = Side(style="thin", color="D9D9D9")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    last_row = 1
+    for r_idx, row in enumerate(main_formulas, start=1):
+        padded = row[:9] + [""] * max(0, 9 - len(row))
+        if r_idx > 1 and not any(str(c).strip() for c in padded[:6]):
+            continue
+        last_row = r_idx
+        for c_idx, val in enumerate(padded, start=1):
+            cell = ws.cell(r_idx, c_idx)
+            if r_idx == 1:
+                cell.value = val
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            else:
+                if c_idx == 6 and not str(val).startswith("="):
+                    dt_val = _parse_date_or_str(val)
+                    cell.value = dt_val
+                    if isinstance(dt_val, datetime):
+                        cell.number_format = "dd/mm/yyyy"
+                else:
+                    cell.value = val
+                cell.alignment = Alignment(
+                    horizontal="left" if c_idx in {2, 3, 9} else "center",
+                    vertical="center",
+                    wrap_text=(c_idx in {3, 9}),
+                )
+            cell.border = border
+
+    ws.freeze_panes = "A2"
+    col_widths = {"A": 12, "B": 20, "C": 38, "D": 18, "E": 11, "F": 16, "G": 14, "H": 16, "I": 48}
+    for col_letter, width in col_widths.items():
+        ws.column_dimensions[col_letter].width = width
+
+    # Ajusta altura da linha usando o texto real renderizado pelo Google Sheets na coluna C
+    chars_per_line = 34
+    for r_idx in range(2, last_row + 1):
+        disp_row = main_display[r_idx - 1] if r_idx - 1 < len(main_display) else []
+        vis_c = disp_row[2] if len(disp_row) > 2 else ""
+        if vis_c:
+            total_lines = sum(
+                max(1, math.ceil(len(p) / chars_per_line))
+                for p in (str(vis_c).splitlines() or [str(vis_c)])
+            )
+            ws.row_dimensions[r_idx].height = max(22.5, total_lines * 15.5 + 6.0)
+
+    # Aba Contatos_Associacoes atualizada
+    ws_c = wb.create_sheet(title=CONTACTS_WORKSHEET)
+    for r_idx, row in enumerate(contact_values, start=1):
+        for c_idx, val in enumerate(row[:2], start=1):
+            cell = ws_c.cell(r_idx, c_idx)
+            cell.value = val
+            cell.border = border
+            if r_idx == 1:
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            else:
+                cell.alignment = Alignment(vertical="center", wrap_text=(c_idx == 2))
+        if r_idx >= 2 and len(row) > 1 and row[1]:
+            lines = max(1, len(str(row[1]).splitlines()))
+            ws_c.row_dimensions[r_idx].height = max(20.0, lines * 15.0 + 4.0)
+    ws_c.column_dimensions["A"].width = 32
+    ws_c.column_dimensions["B"].width = 50
 
     buf = BytesIO()
     wb.save(buf)
@@ -325,7 +549,10 @@ def apply_changes_to_sheets(
     create_backup: bool = True,
     situacao_default_else: str = "",
 ) -> dict[str, str | int]:
-    """Aplica alterações cirurgicamente no Google Sheets via batch_update."""
+    """
+    Aplica alterações cirurgicamente no Google Sheets via batch_update,
+    ativando quebra de texto na coluna Situação (C) para as linhas inseridas.
+    """
     sh = _open_spreadsheet()
     ws = sh.worksheet(MAIN_WORKSHEET)
 
@@ -405,14 +632,14 @@ def apply_changes_to_sheets(
     if batch_payload:
         ws.batch_update(batch_payload, value_input_option="USER_ENTERED")
 
-    if novas_count > 0 and last_data_row >= 2:
-        src_idx = last_data_row - 1
-        dst_start_idx = start_row - 1
-        dst_end_idx = end_row
-
-        sh.batch_update(
-            {
-                "requests": [
+    if novas_count > 0:
+        requests = []
+        if last_data_row >= 2:
+            src_idx = last_data_row - 1
+            dst_start_idx = start_row - 1
+            dst_end_idx = end_row
+            requests.extend(
+                [
                     {
                         "copyPaste": {
                             "source": {
@@ -452,8 +679,29 @@ def apply_changes_to_sheets(
                         }
                     },
                 ]
+            )
+
+        # Garante wrapStrategy=WRAP explícito na coluna Situação (C) para as linhas inseridas
+        requests.append(
+            {
+                "repeatCell": {
+                    "range": {
+                        "sheetId": ws.id,
+                        "startRowIndex": start_row - 1,
+                        "endRowIndex": end_row,
+                        "startColumnIndex": 2,
+                        "endColumnIndex": 3,
+                    },
+                    "cell": {
+                        "userEnteredFormat": {
+                            "wrapStrategy": "WRAP",
+                        }
+                    },
+                    "fields": "userEnteredFormat.wrapStrategy",
+                }
             }
         )
+        sh.batch_update({"requests": requests})
 
     return {
         "backup_tab": backup_name,

@@ -4,7 +4,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 SPREADSHEET_ID = os.getenv("SPREADSHEET_ID", "").strip()
-MAIN_WORKSHEET = os.getenv("MAIN_WORKSHEET", "planilha_atualizada.csv").strip()
+MAIN_WORKSHEET = os.getenv("MAIN_WORKSHEET", "Placas_Registro").strip()
 CONTACTS_WORKSHEET = os.getenv("CONTACTS_WORKSHEET", "Contatos_Associacoes").strip()
 GOOGLE_CREDENTIALS_PATH = os.getenv("GOOGLE_CREDENTIALS_PATH", "credentials.json").strip()
 

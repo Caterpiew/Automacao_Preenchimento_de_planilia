@@ -11,12 +11,13 @@ from sheets_sync import (
     apply_changes_to_sheets,
     build_updated_local_excel,
     export_summary_excel,
+    export_updated_sheets_as_xlsx,
     load_local_excel_data,
     load_sheet_data,
 )
 
-st.set_page_config(page_title="Conciliador de Base (v4)", layout="wide")
-st.title("Conciliador de Veículos na Base, Em Andamento & Agendamentos (v4)")
+st.set_page_config(page_title="Conciliador de Base (v5)", layout="wide")
+st.title("Conciliador de Veículos na Base, Em Andamento & Agendamentos (v5)")
 st.caption(
     "Lê 'Serviços Em Andamento', 'Serviços Agendados' e 'Veículos na Base' (somente Serviço = REBOQUE), "
     "valida duplicidades e gera a planilha após sua confirmação (OK)."
@@ -45,6 +46,7 @@ with st.sidebar:
         st.cache_data.clear()
         st.session_state.pop("confirmed_signature", None)
         st.session_state.pop("confirmed_dups", None)
+        st.session_state.pop("sheets_applied_ok", None)
 
 uploaded_xlsx = None
 if fonte_planilha == "Arquivo Excel Local (Modo Teste)":
@@ -70,20 +72,22 @@ xlsx_bytes = uploaded_xlsx.getvalue() if uploaded_xlsx else b""
 
 try:
     if fonte_planilha == "Google Sheets (Online)":
-        df_sheet, contacts, last_data_row = _cached_load_sheet()
+        df_sheet, contacts, last_data_row, contact_values = _cached_load_sheet()
     else:
         if not uploaded_xlsx:
             st.info("Envie também o arquivo .xlsx local para executar a conciliação.")
             st.stop()
-        df_sheet, contacts, last_data_row = load_local_excel_data(xlsx_bytes)
+        df_sheet, contacts, last_data_row, contact_values = load_local_excel_data(xlsx_bytes)
 except Exception as e:
     st.error(f"Erro ao carregar a planilha: {e}")
     st.stop()
 
+# Inclui hash de contacts na assinatura para refletir imediatamente edições em Contatos_Associacoes
+contacts_hash = hashlib.md5(str(sorted(contacts.items())).encode("utf-8")).hexdigest()
 sig_raw = (
     hashlib.md5(pdf_bytes).hexdigest()
     + hashlib.md5(xlsx_bytes).hexdigest()
-    + f"|v4|{fonte_planilha}|{sistema}|{include_blank_sistema}|{len(df_sheet)}"
+    + f"|v5|{fonte_planilha}|{sistema}|{include_blank_sistema}|{len(df_sheet)}|{contacts_hash}"
 )
 
 report = parse_complete_pdf(BytesIO(pdf_bytes), known_associations=set(contacts.keys()))
@@ -294,6 +298,7 @@ if fonte_planilha == "Arquivo Excel Local (Modo Teste)":
         df_agend_exist=edited_agend_exist,
         last_data_row=last_data_row,
         situacao_default_else=situacao_padrao,
+        updated_contact_values=contact_values,
     )
     col_a, col_b = st.columns(2)
     with col_a:
@@ -321,13 +326,6 @@ else:
 
     col_a, col_b = st.columns(2)
     with col_a:
-        st.download_button(
-            label="Baixar Resumo da Conciliação e Duplicidades (.xlsx)",
-            data=summary_bytes,
-            file_name=f"Resumo_Conciliacao_{timestamp}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-    with col_b:
         if st.button(
             "Aplicar alterações no Google Sheets",
             type="primary",
@@ -344,6 +342,7 @@ else:
                 )
             st.cache_data.clear()
             st.session_state.pop("confirmed_signature", None)
+            st.session_state["sheets_applied_ok"] = True
             st.success(
                 f"Concluído! Novas: {summary['novas']} | "
                 f"Retiradas: {summary['saidas']} | "
@@ -354,3 +353,25 @@ else:
                     else ""
                 )
             )
+    with col_b:
+        st.download_button(
+            label="Baixar Resumo da Conciliação e Duplicidades (.xlsx)",
+            data=summary_bytes,
+            file_name=f"Resumo_Conciliacao_{timestamp}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+
+    st.caption(
+        "Para baixar a planilha completa atualizada (com a aba Contatos_Associacoes sincronizada, "
+        "fórmulas preservadas e quebra de texto na coluna Situação):"
+    )
+    if st.button("Preparar download da Planilha Completa Atualizada (.xlsx)"):
+        with st.spinner("Gerando .xlsx completo a partir do Google Sheets..."):
+            online_xlsx_bytes = export_updated_sheets_as_xlsx()
+        st.download_button(
+            label="Baixar Planilha Completa Atualizada (.xlsx)",
+            data=online_xlsx_bytes,
+            file_name=f"Controle_de_Base_{timestamp}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+        )
