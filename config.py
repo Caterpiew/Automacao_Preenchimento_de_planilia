@@ -12,6 +12,9 @@ PORTAL_DOMAIN_HINT = os.getenv("PORTAL_DOMAIN_HINT", "").strip().lower()
 # Separador de argumentos de fórmula no Google Sheets (";" em pt-BR, "," em en-US)
 FORMULA_SEP = os.getenv("FORMULA_SEP", ";").strip() or ";"
 
+# Serviço permitido para registro e conciliação na planilha
+ALLOWED_SERVICE = "REBOQUE"
+
 # Trava de segurança (Circuit Breaker): alerta/bloqueia se mais de 40% dos veículos ativos saírem de uma vez
 ANOMALY_EXIT_THRESHOLD = 0.40
 

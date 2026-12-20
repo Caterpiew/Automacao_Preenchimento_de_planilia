@@ -6,7 +6,7 @@ from typing import BinaryIO
 
 from pypdf import PdfReader
 
-from config import ASSOCIATION_EXACT_RULES, ASSOCIATION_KEYWORD_RULES, PORTAL_DOMAIN_HINT
+from config import ALLOWED_SERVICE, ASSOCIATION_EXACT_RULES, ASSOCIATION_KEYWORD_RULES, PORTAL_DOMAIN_HINT
 
 
 @dataclass
@@ -15,24 +15,39 @@ class BaseRecord:
     placa: str
     associacao: str
     tomador_raw: str
+    servico: str
     data_envio: str  # DD/MM/AAAA
 
 
 @dataclass
-class ScheduledRecord:
+class ServiceRecord:
+    """Representa registros de 'Serviços Em Andamento' ou 'Serviços Agendados'."""
+
+    secao: str  # "Serviços Em Andamento" | "Serviços Agendados"
     protocolo: str
     placa: str
     associacao: str
     tomador_raw: str
+    servico: str
     prestador: str
-    agendado_para: str  # DD/MM/AAAA HH:MM
+    data_hora_ref: str  # Agendado para ou Abertura do Serviço
+
+
+@dataclass
+class IgnoredServiceRecord:
+    secao: str
+    protocolo: str
+    placa: str
+    servico: str
 
 
 @dataclass
 class ParsedReport:
     base_records: list[BaseRecord]
-    scheduled_records: list[ScheduledRecord]
-    ignored_non_vehicle_scheduled: int
+    in_progress_records: list[ServiceRecord]
+    scheduled_records: list[ServiceRecord]
+    ignored_non_reboque: list[IgnoredServiceRecord]
+    ignored_other_sections: int
     unparsed_blocks: list[str]
     total_protocol_blocks: int
     total_pages: int
@@ -55,7 +70,6 @@ def normalize_association(
         if keyword in clean:
             return target
 
-    # Caso não esteja no dicionário fixo, tenta casar com nomes da aba Contatos_Associacoes
     if known_associations:
         for known in sorted(known_associations, key=len, reverse=True):
             if known and known.upper() in clean:
@@ -67,7 +81,7 @@ def normalize_association(
 def _strip_browser_chrome(text: str) -> list[str]:
     cleaned: list[str] = []
     for line in text.splitlines():
-        # Remove ícones de fonte web (Private Use Area, ex.: olho/link do portal)
+        # Remove ícones de fonte web (Private Use Area, ex.: olho/link/setas do acordeão)
         s = re.sub(r"[\ue000-\uf8ff]", "", line).strip()
         if not s:
             continue
@@ -99,15 +113,44 @@ def _extract_tomador(block: str) -> str:
     return re.sub(r"\s+", " ", tom).strip()
 
 
+def _extract_servico(block: str) -> str:
+    """Extrai exatamente o valor do campo 'Serviço' (ex.: 'REBOQUE', 'TÁXI', 'CHAVEIRO', etc.)."""
+    m_row = re.search(r"Nome Prestador\s*(.*?)\s*Nome Solicitante", block, re.DOTALL | re.I)
+    if not m_row:
+        return ""
+    scope = m_row.group(1)
+
+    # Caso 1: Label "Serviço" em linha própria (evita palavras como "SET SERVIÇO" ou "SERVIÇOS" no nome do prestador)
+    m_line = re.search(r"(?:^|\n)Serviço\s*\n\s*([^\n]+(?:\n[^\n]+)?)", scope, re.I)
+    if m_line:
+        val = m_line.group(1).strip().upper()
+        first_line = val.splitlines()[0].strip()
+        if first_line == ALLOWED_SERVICE:
+            return ALLOWED_SERVICE
+        return re.sub(r"\s+", " ", val).strip()
+
+    # Caso 2: Cabeçalho colado "Telefone PrestadorServiço", onde o serviço vem logo após o telefone
+    m_after_phone = re.search(r"\(\d{2}\)[\d\s\-]+([A-ZÀ-Ú][^\n]*)", scope, re.I)
+    if m_after_phone:
+        return re.sub(r"\s+", " ", m_after_phone.group(1)).strip().upper()
+
+    # Caso 3: Cabeçalho colado "Telefone PrestadorServiço" sem prestador/telefone preenchidos (serviço na linha seguinte)
+    m_merged_hdr = re.search(r"Telefone Prestador\s*Serviço\s*\n\s*([^\n]+)", scope, re.I)
+    if m_merged_hdr:
+        return re.sub(r"\s+", " ", m_merged_hdr.group(1)).strip().upper()
+
+    return ""
+
+
 def _extract_prestador(block: str) -> str:
     m_prest = re.search(
-        r"Nome Prestador\s*(?:Telefone Prestador)?\s*(.*?)\s*(?:Telefone Prestador|Serviço|\(\d{2}\))",
+        r"Nome Prestador\s*(?:Telefone Prestador)?\s*(.*?)\s*(?:Telefone Prestador|\bServiço\b|\(\d{2}\))",
         block,
         re.DOTALL,
     )
     if not m_prest:
         return ""
-    prest = re.sub(r"Telefone Prestador", "", m_prest.group(1), flags=re.I)
+    prest = re.sub(r"Telefone Prestador|Serviço", "", m_prest.group(1), flags=re.I)
     return re.sub(r"\s+", " ", prest).strip()
 
 
@@ -122,7 +165,6 @@ def _extract_placa(block: str) -> str | None:
         if 6 <= len(cand) <= 8:
             return cand
 
-    # Fallback: busca padrão brasileiro (ABC1234 ou ABC1D23) logo após "Placa:"
     m_pos = re.search(r"Placa:", block)
     if m_pos:
         tail = block[m_pos.end() : m_pos.end() + 120]
@@ -133,10 +175,37 @@ def _extract_placa(block: str) -> str | None:
     return None
 
 
+def _detect_section_transitions(text_before_block: str, current_section: str | None) -> str | None:
+    """Atualiza o acordeão ativo sempre que um cabeçalho de seção aparece no fluxo do PDF."""
+    section_pattern = re.compile(
+        r"^(Atendimentos Pendentes|Serviços Pendentes|Serviços Acionados|"
+        r"Serviços Em Andamento|Serviços Agendados|Veículos na Base)\s*$",
+        re.I | re.M,
+    )
+    sec = current_section
+    for m in section_pattern.finditer(text_before_block):
+        label = m.group(1).strip().lower()
+        if label == "serviços em andamento":
+            sec = "Serviços Em Andamento"
+        elif label == "serviços agendados":
+            sec = "Serviços Agendados"
+        elif label == "veículos na base":
+            sec = "Veículos na Base"
+        else:
+            sec = label.title()
+    return sec
+
+
 def parse_complete_pdf(
     pdf_file: BinaryIO, known_associations: set[str] | None = None
 ) -> ParsedReport:
-    """Lê um único PDF completo do portal separando Serviços Agendados e Veículos na Base."""
+    """
+    Lê um único PDF completo do portal separando:
+      - Serviços Em Andamento
+      - Serviços Agendados
+      - Veículos na Base
+    Considera APENAS registros cujo campo 'Serviço' seja 'REBOQUE'.
+    """
     reader = PdfReader(pdf_file)
     all_lines: list[str] = []
     detected_hint: str | None = None
@@ -151,29 +220,72 @@ def parse_complete_pdf(
     matches = list(re.finditer(r"Protocolo do Serviço", full_text))
 
     base_records: list[BaseRecord] = []
-    scheduled_records: list[ScheduledRecord] = []
-    ignored_non_vehicle = 0
+    in_progress_records: list[ServiceRecord] = []
+    scheduled_records: list[ServiceRecord] = []
+    ignored_non_reboque: list[IgnoredServiceRecord] = []
+    ignored_other_sections = 0
     unparsed_blocks: list[str] = []
 
-    for i, match in enumerate(matches):
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(full_text)
-        block = full_text[match.start() : end]
+    current_section: str | None = None
+    prev_end = 0
 
-        # Remove cabeçalhos de acordeão colados no fim do último card de uma seção
-        block = re.split(r"\n(?:Veículos na Base|Serviços Agendados)\b", block, maxsplit=1)[0]
+    for i, match in enumerate(matches):
+        between_text = full_text[prev_end : match.start()]
+        current_section = _detect_section_transitions(between_text, current_section)
+
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(full_text)
+        prev_end = end
+        raw_block = full_text[match.start() : end]
+
+        block = re.split(
+            r"\n(?:Atendimentos Pendentes|Serviços Pendentes|Serviços Acionados|"
+            r"Serviços Em Andamento|Serviços Agendados|Veículos na Base)\b",
+            raw_block,
+            maxsplit=1,
+            flags=re.I,
+        )[0]
 
         m_proto = re.search(r"\b([A-Z]\d{2}-\d+)\b", block)
         protocolo = m_proto.group(1) if m_proto else f"BLOCO-{i+1}"
 
+        if "Na base desde:" in block:
+            secao = "Veículos na Base"
+        elif "Agendado para" in block:
+            secao = "Serviços Agendados"
+        elif current_section == "Serviços Em Andamento":
+            secao = "Serviços Em Andamento"
+        elif current_section in {"Serviços Agendados", "Veículos na Base"}:
+            secao = current_section
+        elif current_section in {"Atendimentos Pendentes", "Serviços Pendentes", "Serviços Acionados"}:
+            ignored_other_sections += 1
+            continue
+        else:
+            unparsed_blocks.append(f"{protocolo} (seção não identificada)")
+            continue
+
+        servico = _extract_servico(block)
         placa = _extract_placa(block)
+
+        # Regra 2 & 3: Só considerar registros cujo 'Serviço' seja 'REBOQUE'
+        if servico != ALLOWED_SERVICE:
+            ignored_non_reboque.append(
+                IgnoredServiceRecord(
+                    secao=secao,
+                    protocolo=protocolo,
+                    placa=placa or "(sem placa)",
+                    servico=servico or "(não identificado)",
+                )
+            )
+            continue
+
+        if not placa:
+            unparsed_blocks.append(f"{protocolo} ({secao} — serviço REBOQUE sem placa identificada)")
+            continue
+
         tomador_raw = _extract_tomador(block)
         associacao = normalize_association(tomador_raw, known_associations)
 
-        # Classificação automática pela assinatura estrutural do bloco
-        if "Na base desde:" in block:
-            if not placa:
-                unparsed_blocks.append(f"{protocolo} (Veículos na Base sem placa identificada)")
-                continue
+        if secao == "Veículos na Base":
             m_date = re.search(r"Na base desde:\s*(\d{2}/\d{2}/\d{4})", block) or re.search(
                 r"(\d{2}/\d{2}/\d{4}),\s*\d{2}:\d{2}:\d{2}", block
             )
@@ -184,42 +296,53 @@ def parse_complete_pdf(
                     placa=placa,
                     associacao=associacao,
                     tomador_raw=tomador_raw,
+                    servico=servico,
                     data_envio=data_envio,
                 )
             )
-
-        elif "Agendado para" in block:
-            # Ignora serviços não-veiculares (ex.: assistência residencial sem campo Placa:)
-            if "Placa:" not in block and not placa:
-                ignored_non_vehicle += 1
-                continue
-            if not placa:
-                unparsed_blocks.append(f"{protocolo} (Serviços Agendados sem placa identificada)")
-                continue
+        elif secao == "Serviços Agendados":
             m_ag = re.search(
                 r"Agendado para[\s\n]*(\d{2}/\d{2}/\d{4}),?\s*(\d{2}:\d{2})",
                 block,
             )
-            agendado_para = f"{m_ag.group(1)} {m_ag.group(2)}" if m_ag else ""
+            data_ref = f"{m_ag.group(1)} {m_ag.group(2)}" if m_ag else ""
             scheduled_records.append(
-                ScheduledRecord(
+                ServiceRecord(
+                    secao="Serviços Agendados",
                     protocolo=protocolo,
                     placa=placa,
                     associacao=associacao,
                     tomador_raw=tomador_raw,
+                    servico=servico,
                     prestador=_extract_prestador(block),
-                    agendado_para=agendado_para,
+                    data_hora_ref=data_ref,
                 )
             )
-        else:
-            unparsed_blocks.append(
-                f"{protocolo} (seção não identificada — nem 'Na base desde:' nem 'Agendado para')"
+        elif secao == "Serviços Em Andamento":
+            m_ab = re.search(
+                r"Abertura do Serviço[\s\n]*(\d{2}/\d{2}/\d{4}),?\s*(\d{2}:\d{2})",
+                block,
+            )
+            data_ref = f"{m_ab.group(1)} {m_ab.group(2)}" if m_ab else ""
+            in_progress_records.append(
+                ServiceRecord(
+                    secao="Serviços Em Andamento",
+                    protocolo=protocolo,
+                    placa=placa,
+                    associacao=associacao,
+                    tomador_raw=tomador_raw,
+                    servico=servico,
+                    prestador=_extract_prestador(block),
+                    data_hora_ref=data_ref,
+                )
             )
 
     return ParsedReport(
         base_records=base_records,
+        in_progress_records=in_progress_records,
         scheduled_records=scheduled_records,
-        ignored_non_vehicle_scheduled=ignored_non_vehicle,
+        ignored_non_reboque=ignored_non_reboque,
+        ignored_other_sections=ignored_other_sections,
         unparsed_blocks=unparsed_blocks,
         total_protocol_blocks=len(matches),
         total_pages=len(reader.pages),

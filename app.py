@@ -15,11 +15,11 @@ from sheets_sync import (
     load_sheet_data,
 )
 
-st.set_page_config(page_title="Conciliador de Base (v2)", layout="wide")
-st.title("Conciliador de Veículos na Base & Agendamentos")
+st.set_page_config(page_title="Conciliador de Base (v3)", layout="wide")
+st.title("Conciliador de Veículos na Base, Em Andamento & Agendamentos (v3)")
 st.caption(
-    "Envie o PDF completo do monitoramento (Serviços Agendados + Veículos na Base), "
-    "faça a conferência de duplicidades e confirme (OK) para gerar a planilha atualizada."
+    "Lê 'Serviços Em Andamento', 'Serviços Agendados' e 'Veículos na Base' (somente Serviço = REBOQUE), "
+    "valida duplicidades e gera a planilha após sua confirmação (OK)."
 )
 
 with st.sidebar:
@@ -80,11 +80,10 @@ except Exception as e:
     st.error(f"Erro ao carregar a planilha: {e}")
     st.stop()
 
-# Assinatura única da execução atual para resetar o OK se o usuário trocar arquivo ou configuração
 sig_raw = (
     hashlib.md5(pdf_bytes).hexdigest()
     + hashlib.md5(xlsx_bytes).hexdigest()
-    + f"|{fonte_planilha}|{sistema}|{include_blank_sistema}|{len(df_sheet)}"
+    + f"|v3|{fonte_planilha}|{sistema}|{include_blank_sistema}|{len(df_sheet)}"
 )
 
 report = parse_complete_pdf(BytesIO(pdf_bytes), known_associations=set(contacts.keys()))
@@ -103,35 +102,43 @@ prepared = prepare_reconciliation(
     include_blank_sistema=include_blank_sistema,
 )
 
-# Painel de Auditoria da Leitura
-c1, c2, c3, c4, c5, c6 = st.columns(6)
-c1.metric("Linhas lidas da planilha", prepared.stats["planilha_linhas"])
-c2.metric("Blocos lidos no PDF", prepared.stats["pdf_blocos_total"])
-c3.metric("Base no PDF (únicas)", prepared.stats["pdf_base_unicas"])
-c4.metric("Agendados (veiculares)", prepared.stats["pdf_agendados_veiculares"])
-c5.metric("Placas c/ duplicidade", prepared.stats["placas_com_duplicidade"])
-c6.metric("Retirados da base", prepared.stats["saidas"])
+# Painel de Auditoria da Leitura (somente Serviço = REBOQUE)
+c1, c2, c3, c4, c5, c6, c7 = st.columns(7)
+c1.metric("Linhas planilha", prepared.stats["planilha_linhas"])
+c2.metric("Base (únicas)", prepared.stats["pdf_base_unicas"])
+c3.metric("Em Andamento", prepared.stats["pdf_em_andamento_reboque"])
+c4.metric("Agendados", prepared.stats["pdf_agendados_reboque"])
+c5.metric("Ignorados (≠Reboque)", prepared.stats["pdf_ignorados_nao_reboque"])
+c6.metric("Placas duplicadas", prepared.stats["placas_com_duplicidade"])
+c7.metric("Retirados da base", prepared.stats["saidas"])
 
-if prepared.alertas_gerais:
-    with st.expander(f"Alertas gerais e auditoria ({len(prepared.alertas_gerais)})", expanded=False):
+if prepared.alertas_gerais or not prepared.ignorados_nao_reboque.empty:
+    with st.expander(
+        f"Auditoria: Serviços ignorados (≠ REBOQUE) e alertas gerais "
+        f"({len(prepared.ignorados_nao_reboque)} ignorados | {len(prepared.alertas_gerais)} alertas)",
+        expanded=False,
+    ):
         for alerta in prepared.alertas_gerais:
             st.info(alerta)
+        if not prepared.ignorados_nao_reboque.empty:
+            st.caption("Registros ignorados porque o campo 'Serviço' no PDF não é 'REBOQUE':")
+            st.dataframe(prepared.ignorados_nao_reboque, use_container_width=True, hide_index=True)
 
 st.divider()
 
 # ==============================================================================
 # PASSO 1 — CONFERÊNCIA OBRIGATÓRIA DE DUPLICIDADES
 # ==============================================================================
-st.subheader("Passo 1 — Conferência de Duplicidades")
+st.subheader("Passo 1 — Conferência de Duplicidades (Serviço = REBOQUE)")
 
 has_dups = not prepared.duplicidades_conferencia.empty
 
 if has_dups:
     st.warning(
         f"**Atenção: {prepared.stats['placas_com_duplicidade']} placa(s) com duplicidade detectada(s)** "
-        f"({prepared.stats['ocorrencias_duplicadas']} ocorrências no PDF). "
-        "Revise cada ocorrência abaixo, marque quais devem entrar na planilha e clique em **OK** para gerar o resultado. "
-        "Se você marcar duas ou mais caixas da mesma placa, **todas** as marcadas serão registradas."
+        f"({prepared.stats['ocorrencias_duplicadas']} ocorrências). "
+        "Marque abaixo quais ocorrências devem entrar na planilha e clique em **OK**. "
+        "Se marcar duas ou mais caixas da mesma placa, **todas** serão registradas."
     )
 
     with st.expander(
@@ -166,18 +173,18 @@ if has_dups:
             disabled=[
                 "Tipo de duplicidade",
                 "Seção PDF",
+                "Serviço",
                 "Protocolo",
                 "Placa",
                 "Associação",
                 "Linha existente",
                 "Situação atual na planilha",
                 "Prestador",
-                "Agendado para",
+                "Data/Hora Serviço",
                 "e-mail (prévia)",
             ],
         )
 
-        # Mostra contagem rápida ao clicar OK
         ok_clicked = st.form_submit_button(
             "OK — Confirmar conferência de duplicidades e gerar planilha",
             type="primary",
@@ -186,15 +193,17 @@ if has_dups:
             st.session_state["confirmed_signature"] = sig_raw
             st.session_state["confirmed_dups"] = edited_dups.copy()
 else:
-    st.success("Nenhuma duplicidade de placa detectada (nem na mesma aba, nem entre Agendados e Base).")
+    st.success(
+        "Nenhuma duplicidade detectada (nem repetida em Veículos na Base, "
+        "nem sobreposta entre Em Andamento/Agendados e Veículos na Base)."
+    )
     if st.button("OK — Gerar planilha atualizada", type="primary"):
         st.session_state["confirmed_signature"] = sig_raw
         st.session_state["confirmed_dups"] = pd.DataFrame()
 
-# Bloqueia o Passo 2 até o usuário dar "OK" na conferência atual
 if st.session_state.get("confirmed_signature") != sig_raw:
     st.info(
-        "Clique no botão **OK** acima após revisar as duplicidades para liberar a planilha gerada e as opções de exportação/gravação."
+        "Clique no botão **OK** acima após revisar as duplicidades para liberar a planilha gerada e os downloads."
     )
     st.stop()
 
@@ -220,7 +229,7 @@ tab1, tab2, tab3 = st.tabs(
     [
         f"Novas Entradas ({len(final.novas_entradas)})",
         f"Retirados da Base ({len(final.saidas)})",
-        f"Retiradas Agendadas ({len(final.agendados_todos)})",
+        f"Retiradas Agendadas / Em Andamento ({len(final.agendados_todos)})",
     ]
 )
 
@@ -264,6 +273,7 @@ summary_bytes = export_summary_excel(
     df_saidas=edited_saidas,
     df_agend_todos=final.agendados_todos,
     df_dups=final.duplicidades_decididas,
+    df_ign=final.ignorados_nao_reboque,
     alertas=final.alertas_todos,
 )
 

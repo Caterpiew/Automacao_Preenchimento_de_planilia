@@ -3,7 +3,6 @@ from __future__ import annotations
 from copy import copy
 from datetime import datetime
 from io import BytesIO
-from typing import BinaryIO
 
 import gspread
 import openpyxl
@@ -205,24 +204,20 @@ def build_updated_local_excel(
     wb = openpyxl.load_workbook(BytesIO(original_xlsx_bytes))
     ws = wb[MAIN_WORKSHEET] if MAIN_WORKSHEET in wb.sheetnames else wb.active
 
-    # Corrige fórmulas DUMMYFUNCTION herdadas do Google Sheets na coluna G das linhas existentes
     for r in range(2, last_data_row + 1):
         if ws.cell(r, 1).value is not None and str(ws.cell(r, 1).value).strip() != "":
             g_val = str(ws.cell(r, 7).value or "")
             if "__xludf" in g_val or "DUMMYFUNCTION" in g_val:
                 ws.cell(r, 7).value = _excel_col_g_formula(r)
 
-    # 1. Aplica saídas (apenas coluna D)
     if not df_saidas.empty:
         for _, row in df_saidas[df_saidas["Aplicar"] == True].iterrows():
             ws.cell(int(row["Linha"]), 4).value = "Retirado da base"
 
-    # 2. Aplica agendamentos em linhas existentes (apenas coluna D)
     if not df_agend_exist.empty:
         for _, row in df_agend_exist[df_agend_exist["Aplicar"] == True].iterrows():
             ws.cell(int(row["Linha"]), 4).value = row["Novo Status"]
 
-    # 3. Insere todas as novas entradas aprovadas (incluindo múltiplas linhas da mesma placa se marcadas)
     cur_row = last_data_row + 1
     if not df_novas.empty:
         selected_novas = df_novas[df_novas["Aplicar"] == True]
@@ -261,9 +256,10 @@ def export_summary_excel(
     df_saidas: pd.DataFrame,
     df_agend_todos: pd.DataFrame,
     df_dups: pd.DataFrame,
+    df_ign: pd.DataFrame,
     alertas: list[str],
 ) -> bytes:
-    """Gera um arquivo .xlsx com o resumo completo da conciliação e das duplicidades conferidas."""
+    """Gera um arquivo .xlsx com o resumo completo da conciliação, duplicidades e serviços ignorados."""
     buf = BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         (df_novas if not df_novas.empty else pd.DataFrame(columns=["Sem novas entradas"])).to_excel(
@@ -275,7 +271,7 @@ def export_summary_excel(
         (
             df_agend_todos
             if not df_agend_todos.empty
-            else pd.DataFrame(columns=["Sem agendados na planilha"])
+            else pd.DataFrame(columns=["Sem agendados/em andamento na planilha"])
         ).to_excel(writer, sheet_name="Retiradas_Agendadas", index=False)
         (
             df_dups
@@ -283,12 +279,16 @@ def export_summary_excel(
             else pd.DataFrame(columns=["Sem duplicidades detectadas"])
         ).to_excel(writer, sheet_name="Duplicidades_Conferidas", index=False)
         (
+            df_ign
+            if not df_ign.empty
+            else pd.DataFrame(columns=["Nenhum serviço diferente de REBOQUE ignorado"])
+        ).to_excel(writer, sheet_name="Ignorados_Nao_Reboque", index=False)
+        (
             pd.DataFrame({"Alertas": alertas})
             if alertas
             else pd.DataFrame({"Alertas": ["Nenhum alerta registrado"]})
         ).to_excel(writer, sheet_name="Alertas", index=False)
 
-    # Auto-ajuste de largura e cabeçalho limpo
     buf.seek(0)
     wb = openpyxl.load_workbook(buf)
     header_fill = PatternFill("solid", fgColor="0B6E75")
@@ -336,7 +336,6 @@ def apply_changes_to_sheets(
 
     batch_payload: list[dict] = []
 
-    # 1. Saídas: altera APENAS a coluna D (Status)
     saidas_count = 0
     if not df_saidas.empty:
         selected = df_saidas[df_saidas["Aplicar"] == True]
@@ -346,7 +345,6 @@ def apply_changes_to_sheets(
             )
             saidas_count += 1
 
-    # 2. Agendados em linhas existentes: altera APENAS a coluna D (Status)
     agend_exist_count = 0
     if not df_agend_exist.empty:
         selected = df_agend_exist[df_agend_exist["Aplicar"] == True]
@@ -356,7 +354,6 @@ def apply_changes_to_sheets(
             )
             agend_exist_count += 1
 
-    # 3. Novas entradas: adiciona a partir de last_data_row + 1 (preserva múltiplas linhas da mesma placa!)
     novas_selected = (
         df_novas[df_novas["Aplicar"] == True].reset_index(drop=True)
         if not df_novas.empty
@@ -375,7 +372,6 @@ def apply_changes_to_sheets(
         for offset, row in novas_selected.iterrows():
             r_idx = start_row + offset
             if last_data_row >= 2:
-                # Escreve A:F; G:I serão propagadas por copyPaste para manter exatamente a fórmula do Sheets
                 new_rows_values.append(
                     [
                         row["Placa"],
@@ -387,7 +383,6 @@ def apply_changes_to_sheets(
                     ]
                 )
             else:
-                # Planilha estava 100% vazia: grava A:I diretamente com fórmulas completas
                 new_rows_values.append(
                     [
                         row["Placa"],
@@ -410,7 +405,6 @@ def apply_changes_to_sheets(
     if batch_payload:
         ws.batch_update(batch_payload, value_input_option="USER_ENTERED")
 
-    # 4. Se havia linhas anteriores, propaga formatação (A:I) e fórmulas (G:I) da última linha existente
     if novas_count > 0 and last_data_row >= 2:
         src_idx = last_data_row - 1
         dst_start_idx = start_row - 1

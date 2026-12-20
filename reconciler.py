@@ -7,7 +7,7 @@ from datetime import datetime
 import pandas as pd
 
 from config import ANOMALY_EXIT_THRESHOLD
-from pdf_parser import BaseRecord, ParsedReport, ScheduledRecord, normalize_plate
+from pdf_parser import BaseRecord, ParsedReport, ServiceRecord, normalize_plate
 
 
 @dataclass
@@ -18,6 +18,7 @@ class PreparedReconciliation:
     novas_sem_duplicidade: pd.DataFrame
     saidas: pd.DataFrame
     agendados_existentes_sem_dup: pd.DataFrame
+    ignorados_nao_reboque: pd.DataFrame
     alertas_duplicidade: list[str] = field(default_factory=list)
     alertas_gerais: list[str] = field(default_factory=list)
     anomaly_triggered: bool = False
@@ -34,6 +35,7 @@ class FinalReconciliation:
     agendados_existentes: pd.DataFrame
     agendados_todos: pd.DataFrame
     duplicidades_decididas: pd.DataFrame
+    ignorados_nao_reboque: pd.DataFrame
     alertas_todos: list[str] = field(default_factory=list)
 
 
@@ -72,9 +74,12 @@ def prepare_reconciliation(
     include_blank_sistema: bool = False,
 ) -> PreparedReconciliation:
     """
-    Fase 1: Analisa o PDF completo contra a planilha atual, separa todas as placas com
-    duplicidade (mesma aba OU Serviços Agendados + Veículos na Base) para conferência manual
-    e calcula as demais entradas/saídas.
+    Regras v3:
+      - Apenas registros com Serviço == 'REBOQUE' são considerados.
+      - 'Serviços Em Andamento' segue exatamente as mesmas regras de 'Serviços Agendados'.
+      - Uma placa SÓ é considerada duplicada quando:
+          (1) Aparece > 1 vez em 'Veículos na Base'; OU
+          (2) Está em 'Serviços Agendados' e/ou 'Serviços Em Andamento' E também em 'Veículos na Base'.
     """
     alertas_duplicidade: list[str] = []
     alertas_gerais: list[str] = []
@@ -85,7 +90,23 @@ def prepare_reconciliation(
             + ", ".join(report.unparsed_blocks[:10])
         )
 
-    # 1. Normaliza planilha atual (suporta planilha 100% vazia)
+    if report.ignored_other_sections > 0:
+        alertas_gerais.append(
+            f"{report.ignored_other_sections} bloco(s) de outras seções (Pendentes/Acionados) foram ignorados."
+        )
+
+    df_ign = pd.DataFrame(
+        [
+            {
+                "Seção PDF": item.secao,
+                "Protocolo": item.protocolo,
+                "Placa": item.placa,
+                "Serviço": item.servico,
+            }
+            for item in report.ignored_non_reboque
+        ]
+    )
+
     df = _ensure_sheet_columns(df_sheet)
     df["placa_norm"] = df["Placa"].fillna("").astype(str).map(normalize_plate)
     df["assoc_norm"] = df["Associação"].fillna("").astype(str).str.strip().str.upper()
@@ -100,7 +121,6 @@ def prepare_reconciliation(
 
     existing_plates = set(sheet_rows_by_plate.keys())
 
-    # Alerta informativo se a própria planilha já contém placas duplicadas
     for p, rows_list in sheet_rows_by_plate.items():
         if len(rows_list) > 1:
             linhas = ", ".join(str(int(r["excel_row"])) for r in rows_list)
@@ -111,71 +131,63 @@ def prepare_reconciliation(
     other_sistema = "MCK" if sistema == "SAME" else "SAME"
     other_sistema_assocs = set(df.loc[df["sistema_norm"] == other_sistema, "assoc_norm"])
 
-    # 2. Agrupa todas as ocorrências do PDF por placa (sem descartar duplicidades!)
+    # Agrupa registros REBOQUE por seção
     base_by_plate: dict[str, list[BaseRecord]] = defaultdict(list)
     for rec in sorted(report.base_records, key=lambda r: _parse_br_date(r.data_envio)):
         base_by_plate[rec.placa].append(rec)
 
-    sched_by_plate: dict[str, list[ScheduledRecord]] = defaultdict(list)
-    for srec in sorted(report.scheduled_records, key=lambda r: _parse_br_datetime(r.agendado_para)):
-        sched_by_plate[srec.placa].append(srec)
+    andam_by_plate: dict[str, list[ServiceRecord]] = defaultdict(list)
+    for srec in sorted(report.in_progress_records, key=lambda r: _parse_br_datetime(r.data_hora_ref)):
+        andam_by_plate[srec.placa].append(srec)
 
-    all_pdf_plates = sorted(set(base_by_plate.keys()) | set(sched_by_plate.keys()))
+    agend_by_plate: dict[str, list[ServiceRecord]] = defaultdict(list)
+    for srec in sorted(report.scheduled_records, key=lambda r: _parse_br_datetime(r.data_hora_ref)):
+        agend_by_plate[srec.placa].append(srec)
 
-    # 3. Identifica TODOS os cenários de duplicidade exigidos:
-    #    Cenário 1A: >= 2 ocorrências em "Veículos na Base"
-    #    Cenário 1B: >= 2 ocorrências em "Serviços Agendados"
-    #    Cenário 2 : >= 1 em "Serviços Agendados" E >= 1 em "Veículos na Base"
+    service_by_plate: dict[str, list[ServiceRecord]] = defaultdict(list)
+    for placa in set(andam_by_plate.keys()) | set(agend_by_plate.keys()):
+        combined = andam_by_plate.get(placa, []) + agend_by_plate.get(placa, [])
+        service_by_plate[placa] = sorted(combined, key=lambda r: _parse_br_datetime(r.data_hora_ref))
+
+    # Identifica EXCLUSIVAMENTE os casos de duplicidade definidos na v3
     duplicate_plates: set[str] = set()
     dup_rows: list[dict] = []
 
-    for placa in all_pdf_plates:
-        b_list = base_by_plate.get(placa, [])
-        s_list = sched_by_plate.get(placa, [])
+    for placa in sorted(base_by_plate.keys()):
+        b_list = base_by_plate[placa]
+        a_list = andam_by_plate.get(placa, [])
+        g_list = agend_by_plate.get(placa, [])
+        srv_list = service_by_plate.get(placa, [])
 
         dup_in_base = len(b_list) > 1
-        dup_in_sched = len(s_list) > 1
-        overlap_both = len(b_list) >= 1 and len(s_list) >= 1
+        overlap_with_service = len(b_list) >= 1 and len(srv_list) >= 1
 
-        if not (dup_in_base or dup_in_sched or overlap_both):
+        if not (dup_in_base or overlap_with_service):
             continue
 
         duplicate_plates.add(placa)
 
-        # Monta rótulo e mensagem de alerta claros
-        tipos = []
+        motivos = []
         if dup_in_base:
-            tipos.append("Mesma aba (Veículos na Base)")
-        if dup_in_sched:
-            tipos.append("Mesma aba (Serviços Agendados)")
-        if overlap_both:
-            tipos.append("Serviços Agendados + Veículos na Base")
-        tipo_label = " | ".join(tipos)
+            motivos.append("Mais de 1x em Veículos na Base")
+        if a_list and g_list:
+            motivos.append("Serviços Em Andamento + Serviços Agendados + Veículos na Base")
+        elif a_list:
+            motivos.append("Serviços Em Andamento + Veículos na Base")
+        elif g_list:
+            motivos.append("Serviços Agendados + Veículos na Base")
+        tipo_label = " | ".join(motivos)
 
-        protos_b = ", ".join(r.protocolo for r in b_list)
-        protos_s = ", ".join(r.protocolo for r in s_list)
-        if overlap_both and (dup_in_base or dup_in_sched):
-            alertas_duplicidade.append(
-                f"Placa `{placa}` — **{tipo_label}** "
-                f"(Base [{len(b_list)}x]: {protos_b} | Agendados [{len(s_list)}x]: {protos_s})."
-            )
-        elif overlap_both:
-            alertas_duplicidade.append(
-                f"Placa `{placa}` presente em **Serviços Agendados e Veículos na Base** "
-                f"(Agendamento: {protos_s} | Base: {protos_b})."
-            )
-        elif dup_in_base:
-            alertas_duplicidade.append(
-                f"Placa `{placa}` duplicada na aba **Veículos na Base** "
-                f"({len(b_list)} ocorrências: {protos_b})."
-            )
-        elif dup_in_sched:
-            alertas_duplicidade.append(
-                f"Placa `{placa}` duplicada na aba **Serviços Agendados** "
-                f"({len(s_list)} ocorrências: {protos_s})."
-            )
+        partes_alerta = [f"Base ({len(b_list)}x): {', '.join(r.protocolo for r in b_list)}"]
+        if a_list:
+            partes_alerta.append(f"Em Andamento ({len(a_list)}x): {', '.join(r.protocolo for r in a_list)}")
+        if g_list:
+            partes_alerta.append(f"Agendados ({len(g_list)}x): {', '.join(r.protocolo for r in g_list)}")
 
-        # Verifica situação atual dessa placa na planilha
+        alertas_duplicidade.append(
+            f"Placa `{placa}` duplicada — **{tipo_label}** ({' | '.join(partes_alerta)})."
+        )
+
         existing_rows = sheet_rows_by_plate.get(placa, [])
         active_existing = [
             r for r in existing_rows if str(r.get("status_norm", "")).strip() == "Está na base"
@@ -187,18 +199,14 @@ def prepare_reconciliation(
         else:
             resumo_sheet = "Não está na planilha"
 
-        # Data base de referência (mais antiga em Veículos na Base, se existir)
-        ref_base_date = b_list[0].data_envio if b_list else (
-            str(existing_rows[0].get("Data envio base", "")) if existing_rows else ""
-        )
+        ref_base_date = b_list[0].data_envio
 
-        # 3.1 Adiciona cada ocorrência de SERVIÇOS AGENDADOS como caixa de marcação
-        for idx_s, srec in enumerate(s_list):
+        for idx_s, srec in enumerate(srv_list):
             if active_existing and idx_s == 0:
                 acao = "Atualizar linha existente"
                 linha_alvo = int(active_existing[0]["excel_row"])
                 default_checked = True
-            elif not existing_rows and overlap_both and idx_s == 0:
+            elif not existing_rows and overlap_with_service and idx_s == 0:
                 acao = "Inserir nova linha"
                 linha_alvo = None
                 default_checked = True
@@ -207,35 +215,28 @@ def prepare_reconciliation(
                 linha_alvo = None
                 default_checked = False
 
-            data_sugerida = ref_base_date or (
-                srec.agendado_para.split(" ")[0] if srec.agendado_para else ""
-            )
-
             dup_rows.append(
                 {
                     "Incluir na planilha": default_checked,
                     "Tipo de duplicidade": tipo_label,
-                    "Seção PDF": "Serviços Agendados",
+                    "Seção PDF": srec.secao,
+                    "Serviço": srec.servico,
                     "Protocolo": srec.protocolo,
                     "Placa": placa,
                     "Associação": srec.associacao,
                     "Status a aplicar": "Retirada agendada",
-                    "Data envio base": data_sugerida,
+                    "Data envio base": ref_base_date,
                     "Ação": acao,
                     "Linha existente": linha_alvo,
                     "Situação atual na planilha": resumo_sheet,
                     "Prestador": srec.prestador,
-                    "Agendado para": srec.agendado_para,
+                    "Data/Hora Serviço": srec.data_hora_ref,
                     "e-mail (prévia)": known_contacts.get(srec.associacao, ""),
                 }
             )
 
-        # 3.2 Adiciona cada ocorrência de VEÍCULOS NA BASE como caixa de marcação
         for idx_b, brec in enumerate(b_list):
-            # Se NÃO está na planilha e NÃO tem agendamento (ou seja, só duplicidade na Base):
-            # marca a 1ª ocorrência (data mais antiga) por padrão e deixa as demais desmarcadas.
-            # Se tem agendamento (overlap_both), a ocorrência de Agendados já veio marcada por padrão.
-            default_checked = (not existing_rows) and (not overlap_both) and (idx_b == 0)
+            default_checked = (not existing_rows) and (not overlap_with_service) and (idx_b == 0)
 
             if brec.associacao not in known_contacts:
                 alertas_gerais.append(
@@ -247,6 +248,7 @@ def prepare_reconciliation(
                     "Incluir na planilha": default_checked,
                     "Tipo de duplicidade": tipo_label,
                     "Seção PDF": "Veículos na Base",
+                    "Serviço": brec.servico,
                     "Protocolo": brec.protocolo,
                     "Placa": placa,
                     "Associação": brec.associacao,
@@ -256,14 +258,14 @@ def prepare_reconciliation(
                     "Linha existente": None,
                     "Situação atual na planilha": resumo_sheet,
                     "Prestador": "",
-                    "Agendado para": "",
+                    "Data/Hora Serviço": "",
                     "e-mail (prévia)": known_contacts.get(brec.associacao, ""),
                 }
             )
 
     df_duplicidades = pd.DataFrame(dup_rows)
 
-    # 4. REGRA A — Novas entradas SEM duplicidade (1x na Base, 0x em Agendados, ausente na planilha)
+    # REGRA A — Novas entradas SEM duplicidade
     novas_sem_dup_rows = []
     for placa, b_list in base_by_plate.items():
         if placa in duplicate_plates or placa in existing_plates:
@@ -289,7 +291,7 @@ def prepare_reconciliation(
 
     df_novas_sem_dup = pd.DataFrame(novas_sem_dup_rows)
 
-    # 5. REGRA B — Saídas (Status == 'Está na base' na planilha, ausente em Veículos na Base)
+    # REGRA B — Saídas
     saidas_rows = []
     active_same_count = 0
 
@@ -323,7 +325,7 @@ def prepare_reconciliation(
 
     df_saidas = pd.DataFrame(saidas_rows)
 
-    # 6. REGRA C (auditoria de mantidos + reentradas) e REGRA D (agendados SEM duplicidade em linhas existentes)
+    # REGRA C (mantidos) e REGRA D + Regra 5 (Agendados e/ou Em Andamento em linhas existentes)
     agend_exist_sem_dup_rows = []
     blank_sistema_mantidos = []
 
@@ -348,26 +350,23 @@ def prepare_reconciliation(
                     f"(protocolo {pdf_rec.protocolo}, {pdf_rec.data_envio})."
                 )
 
-        # Placas presentes apenas em Serviços Agendados (não duplicadas) que existem na planilha como 'Está na base'
         if (
             placa not in duplicate_plates
-            and placa in sched_by_plate
-            and row["status_norm"].lower()
-            not in {"retirada agendada", "retirado da base", "retirada realizada"}
+            and placa in service_by_plate
             and row["status_norm"] == "Está na base"
         ):
-            srec = sched_by_plate[placa][0]
+            srec = service_by_plate[placa][0]
             agend_exist_sem_dup_rows.append(
                 {
                     "Aplicar": True,
-                    "Origem": "Linha existente",
+                    "Origem": f"Linha existente ({srec.secao})",
                     "Linha": int(row["excel_row"]),
                     "Placa": placa,
                     "Associação": row["Associação"],
                     "Data envio base": row["Data envio base"],
-                    "Protocolo (Agendamento)": srec.protocolo,
+                    "Protocolo": srec.protocolo,
                     "Prestador": srec.prestador,
-                    "Agendado para": srec.agendado_para,
+                    "Data/Hora Serviço": srec.data_hora_ref,
                     "Novo Status": "Retirada agendada",
                 }
             )
@@ -381,14 +380,13 @@ def prepare_reconciliation(
 
     df_agend_exist_sem_dup = pd.DataFrame(agend_exist_sem_dup_rows)
 
-    # 7. Travas de segurança (Circuit Breakers)
     anomaly_triggered = False
     anomaly_reason = ""
 
     if len(report.base_records) == 0:
         anomaly_triggered = True
         anomaly_reason = (
-            "Nenhum registro foi encontrado na seção 'Veículos na Base' do PDF. "
+            "Nenhum registro de REBOQUE foi encontrado na seção 'Veículos na Base' do PDF. "
             "Verifique se o acordeão foi expandido antes de salvar o PDF."
         )
     elif active_same_count > 0:
@@ -406,18 +404,18 @@ def prepare_reconciliation(
         novas_sem_duplicidade=df_novas_sem_dup,
         saidas=df_saidas,
         agendados_existentes_sem_dup=df_agend_exist_sem_dup,
+        ignorados_nao_reboque=df_ign,
         alertas_duplicidade=alertas_duplicidade,
         alertas_gerais=alertas_gerais,
         anomaly_triggered=anomaly_triggered,
         anomaly_reason=anomaly_reason,
         stats={
             "planilha_linhas": len(df),
-            "planilha_unicas": len(existing_plates),
             "pdf_blocos_total": report.total_protocol_blocks,
-            "pdf_base_total": len(report.base_records),
             "pdf_base_unicas": len(base_by_plate),
-            "pdf_agendados_veiculares": len(report.scheduled_records),
-            "pdf_agendados_nao_veiculares": report.ignored_non_vehicle_scheduled,
+            "pdf_em_andamento_reboque": len(report.in_progress_records),
+            "pdf_agendados_reboque": len(report.scheduled_records),
+            "pdf_ignorados_nao_reboque": len(report.ignored_non_reboque),
             "placas_com_duplicidade": len(duplicate_plates),
             "ocorrencias_duplicadas": len(df_duplicidades),
             "saidas": len(df_saidas),
@@ -444,9 +442,6 @@ def finalize_reconciliation(
 
     if confirmed_dups is not None and not confirmed_dups.empty:
         selected_dups = confirmed_dups[confirmed_dups["Incluir na planilha"] == True]
-
-        # Se o usuário marcar "Atualizar linha existente" mais de uma vez para a mesma linha,
-        # a primeira atualiza a linha existente e as seguintes entram como novas linhas (sem perder nenhuma seleção!).
         updated_existing_lines: set[int] = set()
 
         for _, drow in selected_dups.iterrows():
@@ -461,19 +456,18 @@ def finalize_reconciliation(
                 agend_exist_list.append(
                     {
                         "Aplicar": True,
-                        "Origem": "Linha existente (Duplicidade conferida)",
+                        "Origem": f"Linha existente ({drow['Seção PDF']})",
                         "Linha": linha_int,
                         "Placa": drow["Placa"],
                         "Associação": drow["Associação"],
                         "Data envio base": drow["Data envio base"],
-                        "Protocolo (Agendamento)": drow["Protocolo"],
+                        "Protocolo": drow["Protocolo"],
                         "Prestador": drow.get("Prestador", ""),
-                        "Agendado para": drow.get("Agendado para", ""),
+                        "Data/Hora Serviço": drow.get("Data/Hora Serviço", ""),
                         "Novo Status": status_aplicar,
                     }
                 )
             else:
-                # Inserir nova linha (permite múltiplas linhas da mesma placa se o usuário marcou >= 2 caixas!)
                 novas_list.append(
                     {
                         "Aplicar": True,
@@ -490,14 +484,14 @@ def finalize_reconciliation(
                 if status_aplicar.lower() == "retirada agendada":
                     agend_novas_list.append(
                         {
-                            "Origem": "Nova entrada (Duplicidade conferida)",
+                            "Origem": f"Nova entrada ({drow['Seção PDF']})",
                             "Linha": None,
                             "Placa": drow["Placa"],
                             "Associação": drow["Associação"],
                             "Data envio base": drow["Data envio base"],
-                            "Protocolo (Agendamento)": drow["Protocolo"],
+                            "Protocolo": drow["Protocolo"],
                             "Prestador": drow.get("Prestador", ""),
-                            "Agendado para": drow.get("Agendado para", ""),
+                            "Data/Hora Serviço": drow.get("Data/Hora Serviço", ""),
                             "Novo Status": status_aplicar,
                         }
                     )
@@ -520,5 +514,6 @@ def finalize_reconciliation(
         agendados_existentes=df_agend_exist,
         agendados_todos=df_agend_todos,
         duplicidades_decididas=confirmed_dups.copy() if confirmed_dups is not None else pd.DataFrame(),
+        ignorados_nao_reboque=prepared.ignorados_nao_reboque.copy(),
         alertas_todos=prepared.alertas_duplicidade + prepared.alertas_gerais,
     )
